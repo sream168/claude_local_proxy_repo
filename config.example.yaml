@@ -1,0 +1,52 @@
+listen_host: 127.0.0.1
+listen_port: 4000
+timeout_seconds: 600
+
+# true: 本地代理 -> 上游三方 这段忽略 TLS 证书校验，适合临时排障。
+# false: 正常校验证书，适合长期使用。
+allow_insecure_upstream_tls: true
+
+# 出站代理：本地代理 -> 第三方上游 这一跳是否经由 http(s) 代理转发。
+# 适用场景：上游 API 在内网 / 需翻墙 / 走企业 egress 网关。
+# 仅支持 http、https 两种 scheme。
+outbound_proxy:
+  enabled: false
+  url: ""                          # 全局默认，例如：http://127.0.0.1:7890
+  openai_url: ""                   # 分协议覆盖；留空则回退到 url
+  anthropic_url: ""
+  trust_env: false                 # true 时读取 HTTP(S)_PROXY / NO_PROXY 环境变量
+
+upstreams:
+  openai:
+    base_url: https://third-party.example.com/openai/v1
+    # 留空: 透传客户端 Authorization / X-Api-Key
+    # 非空: 固定使用这里的 key
+    api_key: ""
+  anthropic:
+    base_url: https://third-party.example.com/anthropic/v1
+    api_key: ""
+
+# 本地代理自身的鉴权。建议开启，避免本机其他进程随意调用。
+local_auth:
+  enabled: true
+  api_keys:
+    - local-dev-token
+  accept_bearer: true
+  accept_x_api_key: true
+
+# 客户端模型名 -> 上游模型名
+model_map:
+  openai:
+    gpt-4o-mini: your-openai-model-name
+  anthropic:
+    claude-sonnet-4-5: your-anthropic-model-name
+    claude-3-7-sonnet-latest: your-anthropic-model-name
+
+compat:
+  openai:
+    inject_empty_usage: true
+    inject_empty_system_fingerprint: true
+  anthropic:
+    inject_empty_usage: true
+    inject_missing_content_as_text: true
+    count_tokens_fallback: true
