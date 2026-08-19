@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1141,6 +1142,226 @@ def responses_to_chat_request(
         chat_body["stream_options"] = {"include_usage": True}
 
     return chat_body, context
+
+
+def empty_responses_usage() -> dict[str, Any]:
+    return {
+        "input_tokens": 0,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens": 0,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 0,
+    }
+
+
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def convert_chat_usage(usage: Any) -> dict[str, Any]:
+    if not isinstance(usage, dict):
+        return empty_responses_usage()
+    prompt_details = usage.get("prompt_tokens_details")
+    completion_details = usage.get("completion_tokens_details")
+    return {
+        "input_tokens": _non_negative_int(usage.get("prompt_tokens")),
+        "input_tokens_details": {
+            "cached_tokens": _non_negative_int(
+                prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else None
+            )
+        },
+        "output_tokens": _non_negative_int(usage.get("completion_tokens")),
+        "output_tokens_details": {
+            "reasoning_tokens": _non_negative_int(
+                completion_details.get("reasoning_tokens")
+                if isinstance(completion_details, dict)
+                else None
+            )
+        },
+        "total_tokens": _non_negative_int(usage.get("total_tokens")),
+    }
+
+
+def new_compat_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(12)}"
+
+
+def build_response_envelope(
+    context: ResponsesRequestContext,
+    *,
+    response_id: str,
+    created_at: int,
+    status: str,
+    output: list[dict[str, Any]],
+    usage: Optional[dict[str, Any]],
+    error: Optional[dict[str, Any]] = None,
+    incomplete_details: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "background": False,
+        "error": error,
+        "incomplete_details": incomplete_details,
+        "instructions": None,
+        "max_output_tokens": None,
+        "model": context.client_model,
+        "output": output,
+        "parallel_tool_calls": True,
+        "previous_response_id": None,
+        "reasoning": None,
+        "store": False,
+        "temperature": None,
+        "text": {"format": {"type": "text"}},
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": None,
+        "truncation": "disabled",
+        "usage": usage if usage is not None else empty_responses_usage(),
+        "metadata": {},
+    }
+
+
+def parse_untyped_arguments(arguments: str) -> Any:
+    try:
+        return json.loads(arguments)
+    except (TypeError, ValueError):
+        return arguments
+
+
+def chat_tool_call_to_response_item(
+    tool_call: Any,
+    context: ResponsesRequestContext,
+) -> dict[str, Any]:
+    if not isinstance(tool_call, dict):
+        raise AdapterError("Chat tool call must be an object")
+    function = tool_call.get("function")
+    if not isinstance(function, dict):
+        raise AdapterError("Chat tool call requires a function object")
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        raise AdapterError("Chat tool call requires a function name")
+    arguments_value = function.get("arguments", "")
+    arguments = arguments_value if isinstance(arguments_value, str) else stable_json(arguments_value)
+    call_id = tool_call.get("id")
+    if not isinstance(call_id, str) or not call_id:
+        call_id = new_compat_id("call")
+    kind = context.tool_kinds.get(name, "function")
+
+    if kind == "custom":
+        parsed = parse_untyped_arguments(arguments)
+        custom_input = (
+            parsed["input"]
+            if isinstance(parsed, dict) and isinstance(parsed.get("input"), str)
+            else arguments
+        )
+        return {
+            "id": new_compat_id("ctc"),
+            "type": "custom_tool_call",
+            "status": "completed",
+            "call_id": call_id,
+            "name": name,
+            "input": custom_input,
+        }
+    if kind == "tool_search":
+        return {
+            "id": new_compat_id("tsc"),
+            "type": "tool_search_call",
+            "status": "completed",
+            "call_id": call_id,
+            "arguments": parse_untyped_arguments(arguments),
+            "execution": "client",
+        }
+    return {
+        "id": new_compat_id("fc"),
+        "type": "function_call",
+        "status": "completed",
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments,
+    }
+
+
+def chat_completion_to_response(
+    payload: Any,
+    context: ResponsesRequestContext,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise AdapterError("Chat Completions response must be a JSON object", status_code=502)
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise AdapterError("Chat Completions response has no choices", status_code=502)
+    if len(choices) > 1:
+        context.warnings.append("multiple_choices_ignored")
+    choice = next(
+        (candidate for candidate in choices if isinstance(candidate, dict) and candidate.get("index") == 0),
+        choices[0],
+    )
+    if not isinstance(choice, dict):
+        raise AdapterError("Chat Completions choice must be an object", status_code=502)
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise AdapterError("Chat Completions choice has no message", status_code=502)
+
+    finish_reason = choice.get("finish_reason")
+    status = "completed"
+    incomplete_details: Optional[dict[str, Any]] = None
+    if finish_reason == "length":
+        status = "incomplete"
+        incomplete_details = {"reason": "max_output_tokens"}
+    elif finish_reason == "content_filter":
+        status = "incomplete"
+        incomplete_details = {"reason": "content_filter"}
+
+    output: list[dict[str, Any]] = []
+    content_parts: list[dict[str, Any]] = []
+    content = message.get("content")
+    if isinstance(content, str) and content:
+        content_parts.append(
+            {
+                "type": "output_text",
+                "text": content,
+                "annotations": [],
+                "logprobs": [],
+            }
+        )
+    refusal = message.get("refusal")
+    if isinstance(refusal, str) and refusal:
+        content_parts.append({"type": "refusal", "refusal": refusal})
+    if content_parts:
+        output.append(
+            {
+                "id": new_compat_id("msg"),
+                "type": "message",
+                "status": status,
+                "role": "assistant",
+                "content": content_parts,
+            }
+        )
+
+    tool_calls = message.get("tool_calls") or []
+    if not isinstance(tool_calls, list):
+        raise AdapterError("Chat tool_calls must be an array", status_code=502)
+    output.extend(chat_tool_call_to_response_item(call, context) for call in tool_calls)
+
+    usage_value = payload.get("usage")
+    if not isinstance(usage_value, dict):
+        context.warnings.append("missing_usage")
+    created = payload.get("created")
+    created_at = created if isinstance(created, int) and not isinstance(created, bool) else int(time.time())
+    return build_response_envelope(
+        context,
+        response_id=new_compat_id("resp"),
+        created_at=created_at,
+        status=status,
+        output=output,
+        usage=convert_chat_usage(usage_value),
+        incomplete_details=incomplete_details,
+    )
 
 
 def should_stream_passthrough(protocol: str, method: str, path: str, body_json: Any) -> bool:

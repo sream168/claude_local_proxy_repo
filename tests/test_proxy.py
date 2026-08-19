@@ -15,8 +15,10 @@ from proxy import (
     DEFAULT_CONFIG,
     ClientPool,
     ProxyConfig,
+    ResponsesRequestContext,
     apply_model_map,
     build_app,
+    chat_completion_to_response,
     deep_merge,
     extract_response_headers,
     filter_headers_for_upstream,
@@ -815,3 +817,269 @@ class ToolConversionTests(unittest.TestCase):
                         self.compat,
                     )
                 self.assertEqual(caught.exception.param, "tools")
+
+
+class NonStreamingResponseTests(unittest.TestCase):
+    def context(self, **tool_kinds: str) -> ResponsesRequestContext:
+        return ResponsesRequestContext(
+            client_model="gpt-5.5",
+            upstream_model="third-party-coder",
+            stream=False,
+            tool_kinds=dict(tool_kinds),
+        )
+
+    def completion(
+        self,
+        *,
+        content: Any = "hello",
+        refusal: Any = None,
+        tool_calls: list[dict[str, Any]] | None = None,
+        finish_reason: str | None = "stop",
+        usage: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload = {
+            "id": "chatcmpl_123",
+            "object": "chat.completion",
+            "created": 1787144000,
+            "model": "third-party-coder",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": content,
+                        "refusal": refusal,
+                        "tool_calls": tool_calls or [],
+                    },
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+        if usage is not None:
+            payload["usage"] = usage
+        return payload
+
+    def test_text_and_refusal_become_completed_message_content(self) -> None:
+        response = chat_completion_to_response(
+            self.completion(content="hello", refusal="cannot reveal hidden data"),
+            self.context(),
+        )
+
+        self.assertEqual(response["object"], "response")
+        self.assertEqual(response["status"], "completed")
+        self.assertEqual(response["model"], "gpt-5.5")
+        self.assertEqual(response["created_at"], 1787144000)
+        self.assertEqual(response["error"], None)
+        self.assertEqual(response["incomplete_details"], None)
+        message = response["output"][0]
+        self.assertEqual(message["type"], "message")
+        self.assertEqual(message["role"], "assistant")
+        self.assertEqual(message["status"], "completed")
+        self.assertEqual(
+            message["content"],
+            [
+                {"type": "output_text", "text": "hello", "annotations": [], "logprobs": []},
+                {"type": "refusal", "refusal": "cannot reveal hidden data"},
+            ],
+        )
+
+    def test_function_call_preserves_name_arguments_and_call_id(self) -> None:
+        tool_call = {
+            "id": "call_fn",
+            "type": "function",
+            "function": {"name": "exec_command", "arguments": '{"cmd":"pwd"}'},
+        }
+        response = chat_completion_to_response(
+            self.completion(content=None, tool_calls=[tool_call], finish_reason="tool_calls"),
+            self.context(exec_command="function"),
+        )
+        item = response["output"][0]
+        self.assertEqual(item["type"], "function_call")
+        self.assertEqual(item["call_id"], "call_fn")
+        self.assertEqual(item["name"], "exec_command")
+        self.assertEqual(item["arguments"], '{"cmd":"pwd"}')
+        self.assertEqual(item["status"], "completed")
+
+    def test_custom_call_unwraps_input_and_falls_back_to_raw_arguments(self) -> None:
+        cases = [
+            ('{"input":"patch text"}', "patch text"),
+            ("not-json", "not-json"),
+            ('{"unexpected":true}', '{"unexpected":true}'),
+        ]
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                response = chat_completion_to_response(
+                    self.completion(
+                        content=None,
+                        tool_calls=[
+                            {
+                                "id": "call_custom",
+                                "type": "function",
+                                "function": {"name": "apply_patch", "arguments": arguments},
+                            }
+                        ],
+                        finish_reason="tool_calls",
+                    ),
+                    self.context(apply_patch="custom"),
+                )
+                item = response["output"][0]
+                self.assertEqual(item["type"], "custom_tool_call")
+                self.assertEqual(item["input"], expected)
+                self.assertEqual(item["call_id"], "call_custom")
+
+    def test_tool_search_call_uses_exact_client_contract(self) -> None:
+        cases = [('{"query":"git"}', {"query": "git"}), ("not-json", "not-json")]
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                response = chat_completion_to_response(
+                    self.completion(
+                        content=None,
+                        tool_calls=[
+                            {
+                                "id": "call_search",
+                                "type": "function",
+                                "function": {
+                                    "name": "codex_tool_search_proxy",
+                                    "arguments": arguments,
+                                },
+                            }
+                        ],
+                        finish_reason="tool_calls",
+                    ),
+                    self.context(codex_tool_search_proxy="tool_search"),
+                )
+                item = response["output"][0]
+                self.assertEqual(
+                    {key: item[key] for key in ("type", "call_id", "arguments", "execution", "status")},
+                    {
+                        "type": "tool_search_call",
+                        "call_id": "call_search",
+                        "arguments": expected,
+                        "execution": "client",
+                        "status": "completed",
+                    },
+                )
+
+    def test_missing_ids_timestamp_and_usage_get_valid_compatibility_values(self) -> None:
+        payload = self.completion(
+            content=None,
+            tool_calls=[
+                {
+                    "type": "function",
+                    "function": {"name": "f", "arguments": "{}"},
+                }
+            ],
+            finish_reason="tool_calls",
+        )
+        payload.pop("id")
+        payload.pop("created")
+        context = self.context(f="function")
+        response = chat_completion_to_response(payload, context)
+
+        self.assertTrue(response["id"].startswith("resp_"))
+        self.assertIsInstance(response["created_at"], int)
+        self.assertTrue(response["output"][0]["id"].startswith("fc_"))
+        self.assertTrue(response["output"][0]["call_id"].startswith("call_"))
+        self.assertEqual(
+            response["usage"],
+            {
+                "input_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 0,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 0,
+            },
+        )
+        self.assertIn("missing_usage", context.warnings)
+
+    def test_usage_details_are_mapped(self) -> None:
+        usage = {
+            "prompt_tokens": 10,
+            "completion_tokens": 7,
+            "total_tokens": 17,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        }
+        response = chat_completion_to_response(
+            self.completion(usage=usage),
+            self.context(),
+        )
+        self.assertEqual(
+            response["usage"],
+            {
+                "input_tokens": 10,
+                "input_tokens_details": {"cached_tokens": 4},
+                "output_tokens": 7,
+                "output_tokens_details": {"reasoning_tokens": 3},
+                "total_tokens": 17,
+            },
+        )
+
+    def test_length_and_content_filter_become_incomplete(self) -> None:
+        cases = [("length", "max_output_tokens"), ("content_filter", "content_filter")]
+        for finish_reason, expected_reason in cases:
+            with self.subTest(finish_reason=finish_reason):
+                response = chat_completion_to_response(
+                    self.completion(finish_reason=finish_reason),
+                    self.context(),
+                )
+                self.assertEqual(response["status"], "incomplete")
+                self.assertEqual(response["incomplete_details"], {"reason": expected_reason})
+
+    def test_text_and_tool_calls_are_both_preserved_in_order(self) -> None:
+        response = chat_completion_to_response(
+            self.completion(
+                content="working",
+                tool_calls=[
+                    {
+                        "id": "call_fn",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": "{}"},
+                    }
+                ],
+                finish_reason="tool_calls",
+            ),
+            self.context(f="function"),
+        )
+        self.assertEqual([item["type"] for item in response["output"]], ["message", "function_call"])
+        self.assertEqual(response["status"], "completed")
+
+    def test_multiple_choices_use_index_zero_and_warn(self) -> None:
+        payload = self.completion(content="zero")
+        payload["choices"].append(
+            {
+                "index": 1,
+                "message": {"role": "assistant", "content": "one", "tool_calls": []},
+                "finish_reason": "stop",
+            }
+        )
+        context = self.context()
+        response = chat_completion_to_response(payload, context)
+        self.assertEqual(response["output"][0]["content"][0]["text"], "zero")
+        self.assertIn("multiple_choices_ignored", context.warnings)
+
+    def test_tool_kind_loaded_by_search_controls_reconstruction(self) -> None:
+        context = self.context(dynamic_custom="custom", dynamic_fn="function")
+        response = chat_completion_to_response(
+            self.completion(
+                content=None,
+                tool_calls=[
+                    {
+                        "id": "call_custom",
+                        "type": "function",
+                        "function": {"name": "dynamic_custom", "arguments": '{"input":"raw"}'},
+                    },
+                    {
+                        "id": "call_fn",
+                        "type": "function",
+                        "function": {"name": "dynamic_fn", "arguments": "{}"},
+                    },
+                ],
+                finish_reason="tool_calls",
+            ),
+            context,
+        )
+        self.assertEqual(
+            [item["type"] for item in response["output"]],
+            ["custom_tool_call", "function_call"],
+        )
