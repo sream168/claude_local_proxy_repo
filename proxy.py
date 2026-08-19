@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import secrets
@@ -10,7 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import uvicorn
@@ -30,6 +31,7 @@ OPTIONAL_CHAT_COMPAT_FIELDS = frozenset(
         "prompt_cache_key",
     }
 )
+LOGGER = logging.getLogger("local_proxy")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen_host": "127.0.0.1",
@@ -346,6 +348,126 @@ def require_local_auth(request: Request, cfg: ProxyConfig) -> None:
         raise HTTPException(status_code=401, detail="invalid local proxy api key")
 
 
+def safe_request_id(request: Request) -> str:
+    cached = getattr(request.state, "proxy_request_id", None)
+    if isinstance(cached, str):
+        return cached
+    candidate = request.headers.get("x-request-id", "")
+    if (
+        1 <= len(candidate) <= 128
+        and all(33 <= ord(character) <= 126 for character in candidate)
+    ):
+        request_id = candidate
+    else:
+        request_id = f"req_{secrets.token_hex(12)}"
+    request.state.proxy_request_id = request_id
+    return request_id
+
+
+@dataclass
+class ProxyRequestLog:
+    request_id: str
+    method: str
+    route: str
+    protocol: str
+    started_at: float = field(default_factory=time.monotonic)
+    emitted: bool = False
+
+    def emit(
+        self,
+        status_code: int,
+        *,
+        outcome: str,
+        exception_category: Optional[str] = None,
+    ) -> None:
+        if self.emitted:
+            return
+        self.emitted = True
+        elapsed_ms = max(0.0, (time.monotonic() - self.started_at) * 1000)
+        LOGGER.info(
+            "request_id=%s method=%s route=%s protocol=%s status=%s outcome=%s exception=%s elapsed_ms=%.3f",
+            self.request_id,
+            self.method,
+            self.route,
+            self.protocol,
+            status_code,
+            outcome,
+            exception_category or "none",
+            elapsed_ms,
+        )
+
+
+async def observe_proxy_request(
+    request: Request,
+    protocol: str,
+    operation: Callable[[], Any],
+) -> Response:
+    context = ProxyRequestLog(
+        request_id=safe_request_id(request),
+        method=request.method,
+        route=request.url.path[:512],
+        protocol=protocol,
+    )
+    try:
+        response = await operation()
+    except HTTPException as exc:
+        cause = exc.__cause__
+        exception_category = type(cause).__name__ if cause is not None else type(exc).__name__
+        context.emit(
+            exc.status_code,
+            outcome="failed",
+            exception_category=exception_category,
+        )
+        raise
+    except asyncio.CancelledError:
+        context.emit(499, outcome="cancelled", exception_category="CancelledError")
+        raise
+    except Exception as exc:
+        context.emit(500, outcome="failed", exception_category=type(exc).__name__)
+        raise
+
+    response.headers.setdefault("x-request-id", context.request_id)
+    marked_exception = getattr(request.state, "proxy_exception_category", None)
+    if isinstance(response, StreamingResponse):
+        original_body = response.body_iterator
+
+        async def observed_body():
+            outcome = "completed"
+            exception_category = marked_exception
+            try:
+                async for chunk in original_body:
+                    yield chunk
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                exception_category = "CancelledError"
+                raise
+            except Exception as exc:
+                outcome = "failed"
+                exception_category = type(exc).__name__
+                raise
+            finally:
+                stream_exception = getattr(request.state, "proxy_stream_exception", None)
+                if stream_exception and outcome == "completed":
+                    outcome = "failed"
+                    exception_category = str(stream_exception)
+                context.emit(
+                    response.status_code,
+                    outcome=outcome,
+                    exception_category=exception_category,
+                )
+
+        response.body_iterator = observed_body()
+        return response
+
+    outcome = "failed" if response.status_code >= 400 or marked_exception else "completed"
+    context.emit(
+        response.status_code,
+        outcome=outcome,
+        exception_category=marked_exception,
+    )
+    return response
+
+
 HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
@@ -381,6 +503,7 @@ def filter_headers_for_upstream(request: Request, auth_header: Optional[str], x_
         "host",
         "content-length",
         "accept-encoding",
+        "x-request-id",
     }
     for k, v in request.headers.items():
         lk = k.lower()
@@ -394,6 +517,7 @@ def filter_headers_for_upstream(request: Request, auth_header: Optional[str], x_
         passthrough["Authorization"] = auth_header
     if x_api_key:
         passthrough["X-Api-Key"] = x_api_key
+    passthrough["x-request-id"] = safe_request_id(request)
     return passthrough
 
 
@@ -2077,11 +2201,71 @@ async def read_bounded_response_body(
     return bytes(collected[:limit]), truncated
 
 
+def collect_request_sensitive_values(
+    cfg: ProxyConfig,
+    request: Request,
+    body: dict[str, Any],
+    upstream_url: str,
+    headers: dict[str, str],
+) -> tuple[str, ...]:
+    values: set[str] = set()
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and len(value) >= 4:
+            values.add(value)
+
+    def add_url(value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        parsed = urlsplit(value)
+        add(parsed.username)
+        add(parsed.password)
+        add(parsed.fragment)
+        for key, item in parse_qsl(parsed.query, keep_blank_values=True):
+            add(key)
+            add(item)
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str) and len(value) >= 8:
+            add(value)
+
+    walk(body)
+    add(request.headers.get("authorization"))
+    add(request.headers.get("x-api-key"))
+    for value in headers.values():
+        add(value)
+    add_url(upstream_url)
+    for upstream in (cfg.data.get("upstreams") or {}).values():
+        if isinstance(upstream, dict):
+            add(upstream.get("api_key"))
+            add_url(upstream.get("base_url"))
+    for key in (cfg.data.get("local_auth") or {}).get("api_keys", []):
+        add(key)
+    outbound = cfg.data.get("outbound_proxy") or {}
+    for name in ("url", "openai_url", "anthropic_url"):
+        add_url(outbound.get(name))
+    return tuple(sorted(values, key=len, reverse=True))
+
+
+def redact_sensitive_text(text: str, sensitive_values: tuple[str, ...]) -> str:
+    redacted = re.sub(r"(?i)\bbearer\s+[^\s,;]+", "Bearer [redacted]", text)
+    for value in sensitive_values:
+        redacted = redacted.replace(value, "[redacted]")
+    return redacted
+
+
 def normalize_openai_error(
     status_code: int,
     body: bytes,
     *,
     truncated: bool,
+    sensitive_values: tuple[str, ...] = (),
 ) -> tuple[JSONResponse, Any]:
     parsed: Any = None
     if not truncated:
@@ -2092,8 +2276,13 @@ def normalize_openai_error(
     upstream_error = parsed.get("error") if isinstance(parsed, dict) else None
     if isinstance(upstream_error, dict):
         message = upstream_error.get("message")
+        safe_message = (
+            redact_sensitive_text(message, sensitive_values)
+            if isinstance(message, str)
+            else f"upstream returned HTTP {status_code}"
+        )
         normalized_error = {
-            "message": message if isinstance(message, str) else f"upstream returned HTTP {status_code}",
+            "message": safe_message,
             "type": upstream_error.get("type") or "upstream_error",
             "code": upstream_error.get("code"),
             "param": upstream_error.get("param"),
@@ -2157,6 +2346,7 @@ async def send_chat_request_with_optional_retry(
     params: Any,
     body: dict[str, Any],
     compat: dict[str, Any],
+    sensitive_values: tuple[str, ...] = (),
 ) -> tuple[Optional[httpx.Response], Optional[JSONResponse]]:
     upstream_resp = await send_chat_request(
         client,
@@ -2175,6 +2365,7 @@ async def send_chat_request_with_optional_retry(
             status_code,
             error_body,
             truncated=truncated,
+            sensitive_values=sensitive_values,
         )
     finally:
         await upstream_resp.aclose()
@@ -2206,6 +2397,7 @@ async def send_chat_request_with_optional_retry(
             retry_resp.status_code,
             retry_error_body,
             truncated=retry_truncated,
+            sensitive_values=sensitive_values,
         )
         return None, retry_error
     finally:
@@ -2238,6 +2430,13 @@ async def handle_openai_responses(
         upstream["base_url"],
         cfg.responses_to_chat["chat_completions_path"],
     )
+    sensitive_values = collect_request_sensitive_values(
+        cfg,
+        request,
+        chat_body,
+        upstream_url,
+        headers,
+    )
     client = pool.get("openai")
     try:
         upstream_resp, upstream_error = await send_chat_request_with_optional_retry(
@@ -2247,11 +2446,13 @@ async def handle_openai_responses(
             params=request.query_params,
             body=chat_body,
             compat=cfg.responses_to_chat,
+            sensitive_values=sensitive_values,
         )
     except httpx.HTTPError as exc:
+        request.state.proxy_exception_category = type(exc).__name__
         return adapter_error_response(
             AdapterError(
-                f"OpenAI-compatible upstream request failed: {exc}",
+                f"OpenAI-compatible upstream request failed ({type(exc).__name__})",
                 status_code=502,
             )
         )
@@ -2289,6 +2490,7 @@ async def handle_openai_responses(
                     for translated in translator.finish():
                         yield translated
                 except Exception as exc:
+                    request.state.proxy_stream_exception = type(exc).__name__
                     for translated in translator.finish(exc):
                         yield translated
             finally:
@@ -2480,7 +2682,10 @@ async def proxy_request(protocol: str, path: str, request: Request, cfg: ProxyCo
     except httpx.HTTPStatusError as exc:
         return build_upstream_error(exc.response)
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"{protocol} upstream request failed: {exc}") from exc
+        raise HTTPException(
+            status_code=502,
+            detail=f"{protocol} upstream request failed ({type(exc).__name__})",
+        ) from exc
 
 
 async def handle_anthropic_count_tokens(
@@ -2530,9 +2735,15 @@ async def handle_anthropic_count_tokens(
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         if fallback_enabled:
             return JSONResponse({"input_tokens": estimate_anthropic_tokens(body_json or {})}, status_code=200)
-        raise HTTPException(status_code=502, detail=f"anthropic count_tokens upstream failed: {exc}") from exc
+        raise HTTPException(
+            status_code=502,
+            detail=f"anthropic count_tokens upstream failed ({type(exc).__name__})",
+        ) from exc
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"anthropic count_tokens upstream failed: {exc}") from exc
+        raise HTTPException(
+            status_code=502,
+            detail=f"anthropic count_tokens upstream failed ({type(exc).__name__})",
+        ) from exc
 
 
 def build_app(cfg: ProxyConfig, pool: Optional[ClientPool] = None) -> FastAPI:
@@ -2543,6 +2754,8 @@ def build_app(cfg: ProxyConfig, pool: Optional[ClientPool] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         try:
+            if not cfg.verify_tls:
+                LOGGER.warning("event=tls_verification_disabled")
             yield
         finally:
             await pool.aclose()
@@ -2551,40 +2764,77 @@ def build_app(cfg: ProxyConfig, pool: Optional[ClientPool] = None) -> FastAPI:
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
+        client_cfg = cfg.data["http_client"]
         return {
             "ok": True,
-            "listen": f"{cfg.listen_host}:{cfg.listen_port}",
-            "openai_base": cfg.data["upstreams"]["openai"]["base_url"],
-            "anthropic_base": cfg.data["upstreams"]["anthropic"]["base_url"],
+            "adapter_enabled": bool(cfg.responses_to_chat["enabled"]),
             "verify_upstream_tls": cfg.verify_tls,
             "outbound_proxy": {
                 "enabled": bool((cfg.data.get("outbound_proxy") or {}).get("enabled", False)),
-                "openai": cfg.outbound_proxy_for("openai"),
-                "anthropic": cfg.outbound_proxy_for("anthropic"),
+                "openai_enabled": bool(cfg.outbound_proxy_for("openai")),
+                "anthropic_enabled": bool(cfg.outbound_proxy_for("anthropic")),
                 "trust_env": cfg.trust_env,
+            },
+            "limits": {
+                "max_request_body_bytes": cfg.max_request_body_bytes,
+                "connect_timeout_seconds": client_cfg["connect_timeout_seconds"],
+                "read_timeout_seconds": cfg.httpx_timeout.read,
+                "write_timeout_seconds": client_cfg["write_timeout_seconds"],
+                "pool_timeout_seconds": client_cfg["pool_timeout_seconds"],
+                "max_connections": client_cfg["max_connections"],
+                "max_keepalive_connections": client_cfg["max_keepalive_connections"],
+                "keepalive_expiry_seconds": client_cfg["keepalive_expiry_seconds"],
             },
         }
 
     @app.api_route("/openai/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def openai_proxy(path: str, request: Request):
-        return await dispatch_openai_path(path, request, cfg, pool)
+        return await observe_proxy_request(
+            request,
+            "openai",
+            lambda: dispatch_openai_path(path, request, cfg, pool),
+        )
 
     @app.api_route("/anthropic/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def anthropic_proxy(path: str, request: Request):
-        return await proxy_request("anthropic", path, request, cfg, pool)
+        return await observe_proxy_request(
+            request,
+            "anthropic",
+            lambda: proxy_request("anthropic", path, request, cfg, pool),
+        )
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def root_proxy(path: str, request: Request):
         canonical_path = canonical_api_path(path)
         if canonical_path == "responses" or canonical_path.startswith("responses/"):
-            return await dispatch_openai_path(path, request, cfg, pool)
+            return await observe_proxy_request(
+                request,
+                "openai",
+                lambda: dispatch_openai_path(path, request, cfg, pool),
+            )
         if canonical_path == "chat/completions":
-            return await dispatch_openai_path(path, request, cfg, pool)
+            return await observe_proxy_request(
+                request,
+                "openai",
+                lambda: dispatch_openai_path(path, request, cfg, pool),
+            )
         if canonical_path == "models" and is_codex_request(request):
-            return await dispatch_openai_path(path, request, cfg, pool)
+            return await observe_proxy_request(
+                request,
+                "openai",
+                lambda: dispatch_openai_path(path, request, cfg, pool),
+            )
         if path.startswith("v1/"):
-            return await proxy_request("anthropic", path, request, cfg, pool)
-        raise HTTPException(status_code=404, detail="unknown path")
+            return await observe_proxy_request(
+                request,
+                "anthropic",
+                lambda: proxy_request("anthropic", path, request, cfg, pool),
+            )
+
+        async def unknown_path() -> Response:
+            raise HTTPException(status_code=404, detail="unknown path")
+
+        return await observe_proxy_request(request, "local", unknown_path)
 
     return app
 

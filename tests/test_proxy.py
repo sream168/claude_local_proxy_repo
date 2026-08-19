@@ -2890,3 +2890,221 @@ class AnthropicRegressionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status_code, 502)
         await connect_pool.aclose()
+
+
+class OperationalHardeningTests(unittest.IsolatedAsyncioTestCase):
+    def sensitive_config(self) -> ProxyConfig:
+        data = deep_merge(
+            deepcopy(DEFAULT_CONFIG),
+            {
+                "allow_insecure_upstream_tls": False,
+                "upstreams": {
+                    "openai": {
+                        "base_url": "https://url-user:url-password@openai.test/v1?query-canary=yes",
+                        "api_key": "upstream-key-canary",
+                    },
+                    "anthropic": {
+                        "base_url": "https://anthropic.test/v1#fragment-canary",
+                        "api_key": "anthropic-key-canary",
+                    },
+                },
+                "outbound_proxy": {
+                    "enabled": True,
+                    "url": "http://proxy-user:proxy-pass@proxy.test:8080?proxy-query-canary=yes",
+                },
+                "local_auth": {
+                    "enabled": False,
+                    "api_keys": ["local-key-canary"],
+                },
+            },
+        )
+        return ProxyConfig(data=data)
+
+    async def test_health_exposes_only_safe_runtime_booleans_and_numbers(self) -> None:
+        cfg = self.sensitive_config()
+        pool = RecordingPool(lambda request: httpx.Response(200, request=request))
+        app = build_app(cfg, pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            response = await client.get("/healthz")
+
+        payload = response.json()
+        rendered = response.text
+        self.assertEqual(payload["adapter_enabled"], True)
+        self.assertEqual(payload["verify_upstream_tls"], True)
+        self.assertEqual(payload["outbound_proxy"], {
+            "enabled": True,
+            "openai_enabled": True,
+            "anthropic_enabled": True,
+            "trust_env": False,
+        })
+        self.assertEqual(payload["limits"]["max_request_body_bytes"], 32 * 1024 * 1024)
+        self.assertEqual(payload["limits"]["max_connections"], 100)
+        self.assertEqual(payload["limits"]["read_timeout_seconds"], 600)
+        for canary in (
+            "url-user",
+            "url-password",
+            "query-canary",
+            "fragment-canary",
+            "proxy-user",
+            "proxy-pass",
+            "proxy-query-canary",
+            "upstream-key-canary",
+            "anthropic-key-canary",
+            "local-key-canary",
+            "openai.test",
+            "anthropic.test",
+            "proxy.test",
+        ):
+            self.assertNotIn(canary, rendered)
+        await pool.aclose()
+
+    async def test_request_logs_are_structured_and_never_contain_payload_or_secrets(self) -> None:
+        canaries = (
+            "prompt-canary-1",
+            "image-url-canary-2",
+            "tool-output-canary-3",
+            "upstream-key-canary",
+            "local-key-canary",
+            "url-password",
+            "query-canary",
+        )
+        pool = RecordingPool(
+            lambda request: httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "request rejected: " + " ".join(canaries),
+                        "type": "invalid_request_error",
+                    }
+                },
+                request=request,
+            )
+        )
+        app = build_app(self.sensitive_config(), pool=pool)
+        with self.assertLogs("local_proxy", level="INFO") as captured:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://proxy.test",
+            ) as client:
+                response = await client.post(
+                    "/v1/responses",
+                    json={
+                        "model": "gpt-5.5",
+                        "input": "prompt-canary-1 image-url-canary-2 tool-output-canary-3",
+                    },
+                    headers={"x-request-id": "safe-request-123"},
+                )
+
+        log_text = "\n".join(captured.output)
+        combined = log_text + response.text
+        self.assertIn("request_id=safe-request-123", log_text)
+        self.assertIn("method=POST", log_text)
+        self.assertIn("route=/v1/responses", log_text)
+        self.assertIn("protocol=openai", log_text)
+        self.assertIn("status=400", log_text)
+        self.assertRegex(log_text, r"elapsed_ms=\d+(?:\.\d+)?")
+        for canary in canaries:
+            self.assertNotIn(canary, combined)
+        await pool.aclose()
+
+    async def test_unsafe_request_id_is_replaced_and_exception_category_is_logged(self) -> None:
+        pool = RecordingPool(
+            lambda request: (_ for _ in ()).throw(
+                httpx.ConnectError("connect failed", request=request)
+            )
+        )
+        app = build_app(test_config(), pool=pool)
+        with self.assertLogs("local_proxy", level="INFO") as captured:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://proxy.test",
+            ) as client:
+                response = await client.post(
+                    "/v1/responses",
+                    json={"model": "gpt-5.5", "input": "hi"},
+                    headers={"x-request-id": "unsafe id with spaces"},
+                )
+
+        request_id = response.headers["x-request-id"]
+        self.assertNotEqual(request_id, "unsafe id with spaces")
+        self.assertRegex(request_id, r"^req_[0-9a-f]+$")
+        log_text = "\n".join(captured.output)
+        self.assertIn(f"request_id={request_id}", log_text)
+        self.assertIn("exception=ConnectError", log_text)
+        self.assertNotIn("unsafe id with spaces", log_text)
+        await pool.aclose()
+
+    async def test_stream_logs_actual_completion_and_cancellation(self) -> None:
+        raw = b'data: {"choices":[]}\n\ndata: [DONE]\n\n'
+        normal_stream = GatedAsyncByteStream([raw])
+        normal_pool = RecordingPool(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=normal_stream,
+                request=request,
+            )
+        )
+        normal_app = build_app(test_config(), pool=normal_pool)
+        normal_exchange = DirectASGIExchange(
+            "/v1/chat/completions",
+            {"model": "gpt-5.5", "messages": [], "stream": True},
+        )
+        with self.assertLogs("local_proxy", level="INFO") as completed_logs:
+            await normal_app(
+                normal_exchange.scope,
+                normal_exchange.receive,
+                normal_exchange.send,
+            )
+        self.assertIn("outcome=completed", "\n".join(completed_logs.output))
+        await normal_pool.aclose()
+
+        cancel_stream = GatedAsyncByteStream(
+            [raw[: raw.index(b"\n\n") + 2], raw[raw.index(b"\n\n") + 2 :]],
+            gate_after_first=True,
+        )
+        cancel_pool = RecordingPool(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=cancel_stream,
+                request=request,
+            )
+        )
+        cancel_app = build_app(test_config(), pool=cancel_pool)
+        cancel_exchange = DirectASGIExchange(
+            "/v1/chat/completions",
+            {"model": "gpt-5.5", "messages": [], "stream": True},
+        )
+        with self.assertLogs("local_proxy", level="INFO") as cancelled_logs:
+            task = asyncio.create_task(
+                cancel_app(
+                    cancel_exchange.scope,
+                    cancel_exchange.receive,
+                    cancel_exchange.send,
+                )
+            )
+            await asyncio.wait_for(cancel_exchange.first_body.wait(), timeout=2)
+            await asyncio.wait_for(cancel_stream.blocked.wait(), timeout=2)
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self.assertIn("outcome=cancelled", "\n".join(cancelled_logs.output))
+        await cancel_pool.aclose()
+
+    async def test_tls_disabled_lifespan_emits_one_safe_warning(self) -> None:
+        data = deepcopy(DEFAULT_CONFIG)
+        data["allow_insecure_upstream_tls"] = True
+        data["local_auth"]["enabled"] = False
+        cfg = ProxyConfig(data=data)
+        pool = RecordingPool(lambda request: httpx.Response(200, request=request))
+        app = build_app(cfg, pool=pool)
+        with self.assertLogs("local_proxy", level="WARNING") as captured:
+            async with app.router.lifespan_context(app):
+                pass
+        warnings = [line for line in captured.output if "tls_verification_disabled" in line]
+        self.assertEqual(len(warnings), 1)
+        self.assertNotIn("http", warnings[0].lower())
