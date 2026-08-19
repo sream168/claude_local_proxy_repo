@@ -3131,3 +3131,84 @@ class OperationalHardeningTests(unittest.IsolatedAsyncioTestCase):
         warnings = [line for line in captured.output if "tls_verification_disabled" in line]
         self.assertEqual(len(warnings), 1)
         self.assertNotIn("http", warnings[0].lower())
+
+
+class ResourceBehaviorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_adapter_requests_reuse_pool_and_cancel_stream_cleanly(self) -> None:
+        created_clients: list[httpx.AsyncClient] = []
+        gated_streams: list[GatedAsyncByteStream] = []
+
+        def upstream_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if body.get("stream"):
+                chat_wire = (FIXTURES / "chat_text_stream.sse").read_bytes()
+                first_end = chat_wire.index(b"\n\n") + 2
+                stream = GatedAsyncByteStream(
+                    [chat_wire[:first_end], chat_wire[first_end:]],
+                    gate_after_first=True,
+                )
+                gated_streams.append(stream)
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=stream,
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl_resource",
+                    "created": 1787144000,
+                    "model": body["model"],
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }],
+                },
+                request=request,
+            )
+
+        def client_factory(**kwargs: Any) -> httpx.AsyncClient:
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(upstream_handler),
+                **kwargs,
+            )
+            created_clients.append(client)
+            return client
+
+        cfg = test_config()
+        pool = ClientPool(cfg, client_factory=client_factory)
+        app = build_app(cfg, pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            responses = await asyncio.gather(*[
+                client.post(
+                    "/v1/responses",
+                    json={"model": "gpt-5.5", "input": f"request {index}", "stream": False},
+                )
+                for index in range(50)
+            ])
+
+        self.assertTrue(all(response.status_code == 200 for response in responses))
+        self.assertTrue(
+            all(response.json()["output"][0]["content"][0]["text"] == "ok" for response in responses)
+        )
+        self.assertEqual(len(created_clients), 1)
+
+        exchange = DirectASGIExchange(
+            "/v1/responses",
+            {"model": "gpt-5.5", "input": "cancel", "stream": True},
+        )
+        task = asyncio.create_task(app(exchange.scope, exchange.receive, exchange.send))
+        await asyncio.wait_for(exchange.first_body.wait(), timeout=2)
+        await asyncio.wait_for(gated_streams[0].blocked.wait(), timeout=2)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        self.assertEqual(gated_streams[0].close_calls, 1)
+
+        await pool.aclose()
+        self.assertTrue(all(client.is_closed for client in created_clients))
