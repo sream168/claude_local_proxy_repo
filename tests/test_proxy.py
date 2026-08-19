@@ -16,6 +16,7 @@ from proxy import (
     ClientPool,
     ProxyConfig,
     ResponsesRequestContext,
+    ResponsesStreamTranslator,
     SSEDecoder,
     SSEEvent,
     apply_model_map,
@@ -1138,3 +1139,508 @@ class SSEDecoderTests(unittest.TestCase):
         decoder = SSEDecoder()
         with self.assertRaisesRegex(AdapterError, "UTF-8"):
             decoder.feed(b"data: \xff\n\n")
+
+
+def fixed_id_factory() -> Callable[[str], str]:
+    counts: dict[str, int] = {}
+
+    def create(prefix: str) -> str:
+        counts[prefix] = counts.get(prefix, 0) + 1
+        return f"{prefix}_fixed_{counts[prefix]}"
+
+    return create
+
+
+def parse_translated_chunks(chunks: list[bytes]) -> list[dict[str, Any]]:
+    decoder = SSEDecoder()
+    events: list[dict[str, Any]] = []
+    for chunk in chunks:
+        for event in decoder.feed(chunk):
+            events.append(json.loads(event.data))
+    for event in decoder.finish():
+        events.append(json.loads(event.data))
+    return events
+
+
+def chat_sse_event(payload: Any) -> SSEEvent:
+    if payload == "[DONE]":
+        return SSEEvent(data="[DONE]")
+    return SSEEvent(data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+
+class ResponsesStreamTests(unittest.TestCase):
+    def context(self, **tool_kinds: str) -> ResponsesRequestContext:
+        return ResponsesRequestContext(
+            client_model="gpt-5.5",
+            upstream_model="mapped-model",
+            stream=True,
+            tool_kinds=dict(tool_kinds),
+        )
+
+    def translate_bytes(
+        self,
+        data: bytes,
+        split: int | None = None,
+        *,
+        context: ResponsesRequestContext | None = None,
+    ) -> list[dict[str, Any]]:
+        decoder = SSEDecoder()
+        translator = ResponsesStreamTranslator(
+            context or self.context(),
+            id_factory=fixed_id_factory(),
+        )
+        output: list[bytes] = []
+        chunks = [data] if split is None else [data[:split], data[split:]]
+        for chunk in chunks:
+            for event in decoder.feed(chunk):
+                output.extend(translator.translate(event))
+        for event in decoder.finish():
+            output.extend(translator.translate(event))
+        return parse_translated_chunks(output)
+
+    def translate_payloads_wire(
+        self,
+        payloads: list[Any],
+        *,
+        context: ResponsesRequestContext | None = None,
+    ) -> bytes:
+        translator = ResponsesStreamTranslator(
+            context or self.context(),
+            id_factory=fixed_id_factory(),
+        )
+        return b"".join(
+            wire
+            for payload in payloads
+            for wire in translator.translate(chat_sse_event(payload))
+        )
+
+    def test_canonical_streams_match_golden_wire_contract(self) -> None:
+        text_data = (FIXTURES / "chat_text_stream.sse").read_bytes()
+        decoder = SSEDecoder()
+        text_translator = ResponsesStreamTranslator(
+            self.context(),
+            id_factory=fixed_id_factory(),
+        )
+        text_wire: list[bytes] = []
+        for event in decoder.feed(text_data):
+            text_wire.extend(text_translator.translate(event))
+        for event in decoder.finish():
+            text_wire.extend(text_translator.translate(event))
+        self.assertEqual(
+            b"".join(text_wire),
+            (FIXTURES / "responses_text_stream.sse").read_bytes(),
+        )
+
+        function_payloads = [
+            {
+                "id": "chatcmpl_fn",
+                "created": 2,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "call_fn",
+                        "function": {"name": "f", "arguments": '{"x":'},
+                    }]},
+                    "finish_reason": None,
+                }],
+            },
+            {
+                "id": "chatcmpl_fn",
+                "created": 2,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "function": {"arguments": "1}"},
+                    }]},
+                    "finish_reason": "tool_calls",
+                }],
+            },
+            "[DONE]",
+        ]
+        self.assertEqual(
+            self.translate_payloads_wire(
+                function_payloads,
+                context=self.context(f="function"),
+            ),
+            (FIXTURES / "responses_function_stream.sse").read_bytes(),
+        )
+
+        custom_payloads = [
+            {
+                "id": "chatcmpl_custom",
+                "created": 3,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "call_custom",
+                        "function": {
+                            "name": "apply_patch",
+                            "arguments": '{"input":"pa',
+                        },
+                    }]},
+                    "finish_reason": None,
+                }],
+            },
+            {
+                "id": "chatcmpl_custom",
+                "created": 3,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "function": {"arguments": 'tch"}'},
+                    }]},
+                    "finish_reason": "tool_calls",
+                }],
+            },
+            "[DONE]",
+        ]
+        self.assertEqual(
+            self.translate_payloads_wire(
+                custom_payloads,
+                context=self.context(apply_patch="custom"),
+            ),
+            (FIXTURES / "responses_custom_stream.sse").read_bytes(),
+        )
+
+        tool_search_payloads = [
+            {
+                "id": "chatcmpl_search",
+                "created": 4,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "function": {
+                            "name": "codex_tool_search_proxy",
+                            "arguments": '{"query":"tools"}',
+                        },
+                    }]},
+                    "finish_reason": None,
+                }],
+            },
+            "[DONE]",
+        ]
+        self.assertEqual(
+            self.translate_payloads_wire(
+                tool_search_payloads,
+                context=self.context(codex_tool_search_proxy="tool_search"),
+            ),
+            (FIXTURES / "responses_tool_search_stream.sse").read_bytes(),
+        )
+
+    def test_text_stream_has_exact_event_order_and_waits_for_done(self) -> None:
+        data = (FIXTURES / "chat_text_stream.sse").read_bytes()
+        baseline = self.translate_bytes(data)
+        for split in range(len(data) + 1):
+            with self.subTest(split=split):
+                self.assertEqual(self.translate_bytes(data, split), baseline)
+
+        self.assertEqual(
+            [event["type"] for event in baseline],
+            [
+                "response.created",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+        )
+        self.assertEqual([event["sequence_number"] for event in baseline], list(range(len(baseline))))
+        self.assertEqual(
+            [event["delta"] for event in baseline if event["type"] == "response.output_text.delta"],
+            ["hel", "lo"],
+        )
+        item_ids = {
+            event["item_id"]
+            for event in baseline
+            if "item_id" in event
+        }
+        item_ids.update(
+            event["item"]["id"]
+            for event in baseline
+            if event["type"] in {"response.output_item.added", "response.output_item.done"}
+        )
+        self.assertEqual(item_ids, {"msg_fixed_1"})
+        completed = baseline[-1]["response"]
+        self.assertEqual(completed["model"], "gpt-5.5")
+        self.assertEqual(completed["output"][0]["content"][0]["text"], "hello")
+        self.assertEqual(completed["usage"]["input_tokens_details"]["cached_tokens"], 3)
+        self.assertEqual(completed["usage"]["output_tokens_details"]["reasoning_tokens"], 1)
+
+        decoder = SSEDecoder()
+        translator = ResponsesStreamTranslator(self.context(), id_factory=fixed_id_factory())
+        before_done: list[bytes] = []
+        prefix, done = data.rsplit(b"data: [DONE]", 1)
+        for event in decoder.feed(prefix):
+            before_done.extend(translator.translate(event))
+        self.assertNotIn(
+            "response.completed",
+            [event["type"] for event in parse_translated_chunks(before_done)],
+        )
+        for event in decoder.feed(b"data: [DONE]" + done):
+            before_done.extend(translator.translate(event))
+        self.assertEqual(parse_translated_chunks(before_done)[-1]["type"], "response.completed")
+
+    def test_missing_stream_usage_uses_zero_compatibility_shape(self) -> None:
+        payloads = [
+            {
+                "id": "chatcmpl_zero",
+                "created": 1,
+                "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
+            },
+            {
+                "id": "chatcmpl_zero",
+                "created": 1,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            },
+            "[DONE]",
+        ]
+        translator = ResponsesStreamTranslator(self.context(), id_factory=fixed_id_factory())
+        chunks = [wire for payload in payloads for wire in translator.translate(chat_sse_event(payload))]
+        self.assertEqual(parse_translated_chunks(chunks)[-1]["response"]["usage"], {
+            "input_tokens": 0,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 0,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 0,
+        })
+
+    def test_interleaved_function_and_custom_calls_keep_independent_state(self) -> None:
+        payloads = [
+            {
+                "id": "chatcmpl_tools",
+                "created": 2,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "call_fn", "function": {"name": "f", "arguments": '{"x":'}},
+                                {"index": 1, "id": "call_custom", "function": {"name": "c", "arguments": '{"input":"pa'}},
+                            ]
+                        },
+                        "finish_reason": None,
+                    },
+                    {
+                        "index": 1,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "call_g", "function": {"name": "g", "arguments": "{"}}
+                            ]
+                        },
+                        "finish_reason": None,
+                    },
+                ],
+            },
+            {
+                "id": "chatcmpl_tools",
+                "created": 2,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "function": {"arguments": "1}"}},
+                                {"index": 1, "function": {"arguments": "tch\"}"}},
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    },
+                    {
+                        "index": 1,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]},
+                        "finish_reason": "tool_calls",
+                    },
+                ],
+            },
+            "[DONE]",
+        ]
+        translator = ResponsesStreamTranslator(
+            self.context(f="function", c="custom", g="function"),
+            id_factory=fixed_id_factory(),
+        )
+        chunks = [wire for payload in payloads for wire in translator.translate(chat_sse_event(payload))]
+        events = parse_translated_chunks(chunks)
+
+        function_deltas = [
+            event["delta"]
+            for event in events
+            if event["type"] == "response.function_call_arguments.delta"
+        ]
+        self.assertEqual(function_deltas, ['{"x":', "{", "1}", "}"])
+        custom_events = [event for event in events if event["type"].startswith("response.custom_tool_call_input")]
+        self.assertEqual([event["type"] for event in custom_events], [
+            "response.custom_tool_call_input.delta",
+            "response.custom_tool_call_input.done",
+        ])
+        self.assertEqual(custom_events[0]["delta"], "patch")
+        self.assertEqual(custom_events[1]["input"], "patch")
+        terminal_types = [item["type"] for item in events[-1]["response"]["output"]]
+        self.assertEqual(terminal_types, ["function_call", "custom_tool_call", "function_call"])
+        self.assertEqual(len({item["id"] for item in events[-1]["response"]["output"]}), 3)
+
+    def test_tool_search_has_only_item_added_and_done_events(self) -> None:
+        payloads = [
+            {
+                "id": "chatcmpl_search",
+                "created": 3,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "function": {
+                                        "name": "codex_tool_search_proxy",
+                                        "arguments": '{"query":"tools"}',
+                                    },
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            "[DONE]",
+        ]
+        translator = ResponsesStreamTranslator(
+            self.context(codex_tool_search_proxy="tool_search"),
+            id_factory=fixed_id_factory(),
+        )
+        chunks = [wire for payload in payloads for wire in translator.translate(chat_sse_event(payload))]
+        events = parse_translated_chunks(chunks)
+        item_events = [event for event in events if "output_item" in event["type"]]
+        self.assertEqual(
+            [event["type"] for event in item_events],
+            ["response.output_item.added", "response.output_item.done"],
+        )
+        added = item_events[0]["item"]
+        done = item_events[1]["item"]
+        self.assertEqual(added["arguments"], {})
+        self.assertEqual(added["status"], "in_progress")
+        self.assertEqual(done["arguments"], {"query": "tools"})
+        self.assertEqual(done["execution"], "client")
+        self.assertEqual(done["call_id"], added["call_id"])
+
+    def test_mixed_text_and_tool_calls_preserve_output_order(self) -> None:
+        payloads = [
+            {
+                "id": "chatcmpl_mixed",
+                "created": 4,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "content": "checking",
+                            "tool_calls": [
+                                {"index": 0, "id": "call_f", "function": {"name": "f", "arguments": "{}"}}
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            },
+            "[DONE]",
+        ]
+        translator = ResponsesStreamTranslator(
+            self.context(f="function"),
+            id_factory=fixed_id_factory(),
+        )
+        chunks = [wire for payload in payloads for wire in translator.translate(chat_sse_event(payload))]
+        events = parse_translated_chunks(chunks)
+        self.assertEqual(
+            [item["type"] for item in events[-1]["response"]["output"]],
+            ["message", "function_call"],
+        )
+
+    def test_invalid_data_upstream_error_silent_eof_and_iterator_error_fail(self) -> None:
+        cases: list[tuple[str, Callable[[ResponsesStreamTranslator], list[bytes]]]] = [
+            ("invalid-json", lambda translator: translator.translate(SSEEvent(data="not-json"))),
+            (
+                "upstream-error",
+                lambda translator: translator.translate(
+                    chat_sse_event({"error": {"message": "bad upstream", "type": "server_error", "code": "bad"}})
+                ),
+            ),
+            (
+                "silent-eof",
+                lambda translator: translator.translate(
+                    chat_sse_event({"created": 5, "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}]})
+                ) + translator.finish(),
+            ),
+            (
+                "iterator-error",
+                lambda translator: translator.translate(
+                    chat_sse_event({"created": 5, "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}]})
+                ) + translator.finish(RuntimeError("disconnected")),
+            ),
+        ]
+        for name, produce in cases:
+            with self.subTest(name=name):
+                translator = ResponsesStreamTranslator(self.context(), id_factory=fixed_id_factory())
+                events = parse_translated_chunks(produce(translator))
+                self.assertEqual(events[-2]["type"], "error")
+                self.assertEqual(events[-1]["type"], "response.failed")
+                self.assertNotIn("response.completed", [event["type"] for event in events])
+                self.assertEqual(
+                    [event["sequence_number"] for event in events],
+                    list(range(len(events))),
+                )
+
+    def test_tool_call_without_name_fails_once_without_recursive_finalization(self) -> None:
+        translator = ResponsesStreamTranslator(self.context(), id_factory=fixed_id_factory())
+        first = translator.translate(
+            chat_sse_event(
+                {
+                    "id": "chatcmpl_missing_name",
+                    "created": 6,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "function": {"arguments": "{}"}}
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+        )
+
+        events = parse_translated_chunks(
+            first + translator.translate(chat_sse_event("[DONE]"))
+        )
+        self.assertEqual(events[-2]["type"], "error")
+        self.assertEqual(events[-2]["code"], "invalid_upstream_sse")
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertNotIn("response.completed", [event["type"] for event in events])
+
+    def test_length_finish_emits_incomplete_terminal_event(self) -> None:
+        translator = ResponsesStreamTranslator(self.context(), id_factory=fixed_id_factory())
+        chunks = translator.translate(
+            chat_sse_event(
+                {
+                    "created": 6,
+                    "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": "length"}],
+                }
+            )
+        )
+        chunks.extend(translator.translate(chat_sse_event("[DONE]")))
+        events = parse_translated_chunks(chunks)
+        self.assertEqual(events[-1]["type"], "response.incomplete")
+        self.assertEqual(events[-1]["response"]["status"], "incomplete")
+        self.assertEqual(
+            events[-1]["response"]["incomplete_details"],
+            {"reason": "max_output_tokens"},
+        )

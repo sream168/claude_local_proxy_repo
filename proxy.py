@@ -1448,6 +1448,532 @@ class SSEDecoder:
         return SSEEvent(data=data, event=event or None, event_id=event_id)
 
 
+@dataclass
+class StreamTextState:
+    choice_index: int
+    output_index: int
+    item_id: str
+    text_parts: list[str] = field(default_factory=list)
+    added: bool = False
+    closed: bool = False
+
+
+@dataclass
+class StreamToolState:
+    choice_index: int
+    tool_index: int
+    output_index: int
+    item_id: str
+    call_id: str
+    name: str = ""
+    kind: str = "function"
+    argument_parts: list[str] = field(default_factory=list)
+    emitted_argument_parts: int = 0
+    added: bool = False
+    closed: bool = False
+
+
+class ResponsesStreamTranslator:
+    def __init__(
+        self,
+        context: ResponsesRequestContext,
+        *,
+        id_factory: Callable[[str], str] = new_compat_id,
+    ) -> None:
+        self.context = context
+        self._id_factory = id_factory
+        self._response_id = id_factory("resp")
+        self._created_at = 0
+        self._sequence_number = 0
+        self._next_output_index = 0
+        self._text_states: dict[int, StreamTextState] = {}
+        self._tool_states: dict[tuple[int, int], StreamToolState] = {}
+        self._final_output: dict[int, dict[str, Any]] = {}
+        self._usage = empty_responses_usage()
+        self._started = False
+        self._terminal = False
+        self._status = "completed"
+        self._incomplete_details: Optional[dict[str, Any]] = None
+
+    def emit(self, event_type: str, **fields: Any) -> bytes:
+        payload = {
+            "type": event_type,
+            "sequence_number": self._sequence_number,
+            **fields,
+        }
+        self._sequence_number += 1
+        return f"data: {stable_json(payload)}\n\n".encode("utf-8")
+
+    def _allocate_output_index(self) -> int:
+        output_index = self._next_output_index
+        self._next_output_index += 1
+        return output_index
+
+    def _response_snapshot(
+        self,
+        status: str,
+        *,
+        error: Optional[dict[str, Any]] = None,
+        include_usage: bool = True,
+    ) -> dict[str, Any]:
+        response = build_response_envelope(
+            self.context,
+            response_id=self._response_id,
+            created_at=self._created_at,
+            status=status,
+            output=[self._final_output[index] for index in sorted(self._final_output)],
+            usage=self._usage,
+            error=error,
+            incomplete_details=self._incomplete_details,
+        )
+        if not include_usage:
+            response["usage"] = None
+        return response
+
+    def _start(self, payload: dict[str, Any]) -> list[bytes]:
+        if self._started:
+            return []
+        created = payload.get("created")
+        if isinstance(created, int) and not isinstance(created, bool):
+            self._created_at = created
+        else:
+            self._created_at = int(time.time())
+        self._started = True
+        return [
+            self.emit(
+                "response.created",
+                response=self._response_snapshot("in_progress", include_usage=False),
+            )
+        ]
+
+    def translate(self, event: SSEEvent) -> list[bytes]:
+        if self._terminal:
+            return []
+        if event.data == "[DONE]":
+            try:
+                output = self._finalize_all()
+            except AdapterError as exc:
+                return self._fail("invalid_upstream_sse", str(exc), exc)
+            terminal_type = "response.incomplete" if self._status == "incomplete" else "response.completed"
+            output.append(
+                self.emit(
+                    terminal_type,
+                    response=self._response_snapshot(self._status),
+                )
+            )
+            self._terminal = True
+            return output
+
+        try:
+            payload = json.loads(event.data)
+        except (TypeError, ValueError) as exc:
+            return self._fail("invalid_upstream_sse", "upstream SSE data is not valid JSON", exc)
+        if not isinstance(payload, dict):
+            return self._fail("invalid_upstream_sse", "upstream SSE payload must be an object")
+        if "error" in payload:
+            upstream_error = payload.get("error")
+            if isinstance(upstream_error, dict):
+                return self._fail(
+                    str(upstream_error.get("code") or "upstream_error"),
+                    str(upstream_error.get("message") or "upstream stream failed"),
+                    error_type=str(upstream_error.get("type") or "server_error"),
+                    param=upstream_error.get("param"),
+                )
+            return self._fail("upstream_error", str(upstream_error or "upstream stream failed"))
+
+        output = self._start(payload)
+        if isinstance(payload.get("usage"), dict):
+            self._usage = convert_chat_usage(payload["usage"])
+        choices = payload.get("choices", [])
+        if not isinstance(choices, list):
+            return output + self._fail("invalid_upstream_sse", "upstream choices must be an array")
+        try:
+            for position, choice in enumerate(choices):
+                if not isinstance(choice, dict):
+                    raise AdapterError("upstream stream choice must be an object", status_code=502)
+                choice_index_value = choice.get("index", position)
+                if isinstance(choice_index_value, bool) or not isinstance(choice_index_value, int):
+                    raise AdapterError("upstream choice index must be an integer", status_code=502)
+                delta = choice.get("delta") or {}
+                if not isinstance(delta, dict):
+                    raise AdapterError("upstream choice delta must be an object", status_code=502)
+                content = delta.get("content")
+                if content is not None:
+                    if not isinstance(content, str):
+                        raise AdapterError("upstream text delta must be a string", status_code=502)
+                    if content:
+                        output.extend(self._handle_text_delta(choice_index_value, content))
+                tool_calls = delta.get("tool_calls") or []
+                if not isinstance(tool_calls, list):
+                    raise AdapterError("upstream tool_calls delta must be an array", status_code=502)
+                for tool_position, tool_call in enumerate(tool_calls):
+                    output.extend(
+                        self._handle_tool_delta(choice_index_value, tool_position, tool_call)
+                    )
+                finish_reason = choice.get("finish_reason")
+                if finish_reason is not None:
+                    output.extend(self._finish_choice(choice_index_value, finish_reason))
+        except AdapterError as exc:
+            output.extend(self._fail("invalid_upstream_sse", str(exc), exc))
+        return output
+
+    def finish(self, error: Optional[Exception] = None) -> list[bytes]:
+        if self._terminal:
+            return []
+        if error is not None:
+            return self._fail("upstream_stream_error", "upstream stream disconnected", error)
+        return self._fail("upstream_stream_eof", "upstream stream ended before [DONE]")
+
+    def _handle_text_delta(self, choice_index: int, delta: str) -> list[bytes]:
+        state = self._text_states.get(choice_index)
+        output: list[bytes] = []
+        if state is None:
+            state = StreamTextState(
+                choice_index=choice_index,
+                output_index=self._allocate_output_index(),
+                item_id=self._id_factory("msg"),
+            )
+            self._text_states[choice_index] = state
+        if state.closed:
+            raise AdapterError("received text after choice was finalized", status_code=502)
+        if not state.added:
+            state.added = True
+            output.append(
+                self.emit(
+                    "response.output_item.added",
+                    output_index=state.output_index,
+                    item={
+                        "id": state.item_id,
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [],
+                    },
+                )
+            )
+            output.append(
+                self.emit(
+                    "response.content_part.added",
+                    item_id=state.item_id,
+                    output_index=state.output_index,
+                    content_index=0,
+                    part={"type": "output_text", "text": "", "annotations": [], "logprobs": []},
+                )
+            )
+        state.text_parts.append(delta)
+        output.append(
+            self.emit(
+                "response.output_text.delta",
+                item_id=state.item_id,
+                output_index=state.output_index,
+                content_index=0,
+                delta=delta,
+                logprobs=[],
+            )
+        )
+        return output
+
+    def _handle_tool_delta(
+        self,
+        choice_index: int,
+        fallback_tool_index: int,
+        tool_call: Any,
+    ) -> list[bytes]:
+        if not isinstance(tool_call, dict):
+            raise AdapterError("upstream tool call delta must be an object", status_code=502)
+        tool_index_value = tool_call.get("index", fallback_tool_index)
+        if isinstance(tool_index_value, bool) or not isinstance(tool_index_value, int):
+            raise AdapterError("upstream tool index must be an integer", status_code=502)
+        key = (choice_index, tool_index_value)
+        state = self._tool_states.get(key)
+        if state is None:
+            upstream_call_id = tool_call.get("id")
+            call_id = (
+                upstream_call_id
+                if isinstance(upstream_call_id, str) and upstream_call_id
+                else self._id_factory("call")
+            )
+            state = StreamToolState(
+                choice_index=choice_index,
+                tool_index=tool_index_value,
+                output_index=self._allocate_output_index(),
+                item_id=self._id_factory("item"),
+                call_id=call_id,
+            )
+            self._tool_states[key] = state
+        if state.closed:
+            raise AdapterError("received arguments after tool call was finalized", status_code=502)
+
+        function = tool_call.get("function") or {}
+        if not isinstance(function, dict):
+            raise AdapterError("upstream tool function delta must be an object", status_code=502)
+        name = function.get("name")
+        if name is not None:
+            if not isinstance(name, str) or not name:
+                raise AdapterError("upstream tool name must be a string", status_code=502)
+            if state.name and state.name != name:
+                raise AdapterError("upstream changed tool name mid-stream", status_code=502)
+            state.name = name
+            state.kind = self.context.tool_kinds.get(name, "function")
+            prefix = {"function": "fc", "custom": "ctc", "tool_search": "tsc"}.get(
+                state.kind,
+                "fc",
+            )
+            if state.item_id.startswith("item_"):
+                state.item_id = self._id_factory(prefix)
+        arguments = function.get("arguments")
+        if arguments is not None:
+            if not isinstance(arguments, str):
+                raise AdapterError("upstream tool arguments delta must be a string", status_code=502)
+            state.argument_parts.append(arguments)
+
+        output: list[bytes] = []
+        if state.name and not state.added:
+            state.added = True
+            output.append(
+                self.emit(
+                    "response.output_item.added",
+                    output_index=state.output_index,
+                    item=self._tool_item(state, status="in_progress", final=False),
+                )
+            )
+        if state.added and state.kind == "function":
+            while state.emitted_argument_parts < len(state.argument_parts):
+                delta = state.argument_parts[state.emitted_argument_parts]
+                state.emitted_argument_parts += 1
+                if delta:
+                    output.append(
+                        self.emit(
+                            "response.function_call_arguments.delta",
+                            item_id=state.item_id,
+                            output_index=state.output_index,
+                            delta=delta,
+                        )
+                    )
+        return output
+
+    def _finish_choice(self, choice_index: int, finish_reason: Any) -> list[bytes]:
+        if finish_reason == "length":
+            self._status = "incomplete"
+            self._incomplete_details = {"reason": "max_output_tokens"}
+        elif finish_reason == "content_filter":
+            self._status = "incomplete"
+            self._incomplete_details = {"reason": "content_filter"}
+        states: list[tuple[int, str, Any]] = []
+        text_state = self._text_states.get(choice_index)
+        if text_state is not None:
+            states.append((text_state.output_index, "text", text_state))
+        states.extend(
+            (state.output_index, "tool", state)
+            for (state_choice, _), state in self._tool_states.items()
+            if state_choice == choice_index
+        )
+        output: list[bytes] = []
+        for _, kind, state in sorted(states, key=lambda entry: entry[0]):
+            if kind == "text":
+                output.extend(self._finalize_text(state))
+            else:
+                output.extend(self._finalize_tool(state))
+        return output
+
+    def _finalize_all(self, *, failed: bool = False) -> list[bytes]:
+        states: list[tuple[int, str, Any]] = [
+            (state.output_index, "text", state) for state in self._text_states.values()
+        ]
+        states.extend(
+            (state.output_index, "tool", state) for state in self._tool_states.values()
+        )
+        output: list[bytes] = []
+        for _, kind, state in sorted(states, key=lambda entry: entry[0]):
+            if kind == "text":
+                output.extend(self._finalize_text(state, failed=failed))
+            else:
+                output.extend(self._finalize_tool(state, failed=failed))
+        return output
+
+    def _finalize_text(self, state: StreamTextState, *, failed: bool = False) -> list[bytes]:
+        if state.closed or not state.added:
+            return []
+        state.closed = True
+        text = "".join(state.text_parts)
+        item_status = "incomplete" if failed or self._status == "incomplete" else "completed"
+        part = {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
+        item = {
+            "id": state.item_id,
+            "type": "message",
+            "status": item_status,
+            "role": "assistant",
+            "content": [part],
+        }
+        self._final_output[state.output_index] = item
+        return [
+            self.emit(
+                "response.output_text.done",
+                item_id=state.item_id,
+                output_index=state.output_index,
+                content_index=0,
+                text=text,
+                logprobs=[],
+            ),
+            self.emit(
+                "response.content_part.done",
+                item_id=state.item_id,
+                output_index=state.output_index,
+                content_index=0,
+                part=part,
+            ),
+            self.emit("response.output_item.done", output_index=state.output_index, item=item),
+        ]
+
+    def _finalize_tool(self, state: StreamToolState, *, failed: bool = False) -> list[bytes]:
+        if state.closed:
+            return []
+        if not state.name:
+            if failed:
+                state.closed = True
+                return []
+            raise AdapterError("tool call ended without a name", status_code=502)
+        state.closed = True
+        output: list[bytes] = []
+        if not state.added:
+            state.added = True
+            output.append(
+                self.emit(
+                    "response.output_item.added",
+                    output_index=state.output_index,
+                    item=self._tool_item(state, status="in_progress", final=False),
+                )
+            )
+        full_arguments = "".join(state.argument_parts)
+        if state.kind == "function":
+            while state.emitted_argument_parts < len(state.argument_parts):
+                delta = state.argument_parts[state.emitted_argument_parts]
+                state.emitted_argument_parts += 1
+                if delta:
+                    output.append(
+                        self.emit(
+                            "response.function_call_arguments.delta",
+                            item_id=state.item_id,
+                            output_index=state.output_index,
+                            delta=delta,
+                        )
+                    )
+            output.append(
+                self.emit(
+                    "response.function_call_arguments.done",
+                    item_id=state.item_id,
+                    output_index=state.output_index,
+                    arguments=full_arguments,
+                )
+            )
+        elif state.kind == "custom":
+            parsed = parse_untyped_arguments(full_arguments)
+            custom_input = (
+                parsed["input"]
+                if isinstance(parsed, dict) and isinstance(parsed.get("input"), str)
+                else full_arguments
+            )
+            output.append(
+                self.emit(
+                    "response.custom_tool_call_input.delta",
+                    item_id=state.item_id,
+                    output_index=state.output_index,
+                    delta=custom_input,
+                )
+            )
+            output.append(
+                self.emit(
+                    "response.custom_tool_call_input.done",
+                    item_id=state.item_id,
+                    output_index=state.output_index,
+                    input=custom_input,
+                )
+            )
+        final_status = "incomplete" if failed else "completed"
+        item = self._tool_item(state, status=final_status, final=True)
+        self._final_output[state.output_index] = item
+        output.append(
+            self.emit("response.output_item.done", output_index=state.output_index, item=item)
+        )
+        return output
+
+    def _tool_item(
+        self,
+        state: StreamToolState,
+        *,
+        status: str,
+        final: bool,
+    ) -> dict[str, Any]:
+        full_arguments = "".join(state.argument_parts)
+        if state.kind == "custom":
+            parsed = parse_untyped_arguments(full_arguments)
+            custom_input = (
+                parsed["input"]
+                if isinstance(parsed, dict) and isinstance(parsed.get("input"), str)
+                else (full_arguments if final else "")
+            )
+            return {
+                "id": state.item_id,
+                "type": "custom_tool_call",
+                "status": status,
+                "call_id": state.call_id,
+                "name": state.name,
+                "input": custom_input,
+            }
+        if state.kind == "tool_search":
+            return {
+                "id": state.item_id,
+                "type": "tool_search_call",
+                "status": status,
+                "call_id": state.call_id,
+                "arguments": parse_untyped_arguments(full_arguments) if final else {},
+                "execution": "client",
+            }
+        return {
+            "id": state.item_id,
+            "type": "function_call",
+            "status": status,
+            "call_id": state.call_id,
+            "name": state.name,
+            "arguments": full_arguments if final else "",
+        }
+
+    def _fail(
+        self,
+        code: str,
+        message: str,
+        cause: Optional[Exception] = None,
+        *,
+        error_type: str = "server_error",
+        param: Any = None,
+    ) -> list[bytes]:
+        if self._terminal:
+            return []
+        output = self._finalize_all(failed=True)
+        error = {
+            "code": code,
+            "message": message,
+            "type": error_type,
+            "param": param,
+        }
+        output.append(
+            self.emit(
+                "error",
+                code=code,
+                message=message,
+                param=param,
+            )
+        )
+        output.append(
+            self.emit(
+                "response.failed",
+                response=self._response_snapshot("failed", error=error),
+            )
+        )
+        self._terminal = True
+        return output
+
+
 def should_stream_passthrough(protocol: str, method: str, path: str, body_json: Any) -> bool:
     """判断响应是否需要走流式透传，避免大 body 全量进内存。
 
