@@ -704,7 +704,224 @@ def convert_message_content(content: Any, *, role: str, param: str) -> Any:
     return chat_parts
 
 
-def convert_response_input(input_value: Any) -> list[dict[str, Any]]:
+TOOL_SEARCH_PROXY_NAME = "codex_tool_search_proxy"
+EXECUTABLE_RESPONSES_TOOLS = {"function", "custom", "tool_search"}
+
+
+def stable_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def register_tool_kind(
+    name: Any,
+    kind: str,
+    context: ResponsesRequestContext,
+    *,
+    param: str,
+) -> str:
+    if not isinstance(name, str) or not name:
+        raise AdapterError("tool name must be a non-empty string", param=param)
+    if name == TOOL_SEARCH_PROXY_NAME and kind != "tool_search":
+        raise AdapterError("tool name conflicts with the reserved tool-search wrapper", param=param)
+    previous = context.tool_kinds.get(name)
+    if previous is not None and previous != kind:
+        raise AdapterError("tool name is used by conflicting tool kinds", param=param)
+    context.tool_kinds[name] = kind
+    return name
+
+
+def convert_response_tools(
+    tools: Any,
+    tool_choice: Any,
+    context: ResponsesRequestContext,
+) -> tuple[list[dict[str, Any]], Any]:
+    if tools is None:
+        tool_list: list[Any] = []
+    elif isinstance(tools, list):
+        tool_list = tools
+    else:
+        raise AdapterError("tools must be an array", param="tools")
+
+    converted: list[dict[str, Any]] = []
+    executable_names: set[str] = set()
+    seen_names: set[str] = set()
+    for index, tool in enumerate(tool_list):
+        tool_param = f"tools[{index}]"
+        if not isinstance(tool, dict):
+            raise AdapterError("tool definition must be an object", param=tool_param)
+        kind = tool.get("type")
+        if kind not in EXECUTABLE_RESPONSES_TOOLS:
+            context.warnings.append(f"dropped_hosted_tool:{kind or 'unknown'}")
+            continue
+
+        if kind == "tool_search":
+            if tool.get("execution", "client") != "client":
+                context.warnings.append("dropped_hosted_tool:tool_search")
+                continue
+            name = register_tool_kind(
+                TOOL_SEARCH_PROXY_NAME,
+                "tool_search",
+                context,
+                param="tools",
+            )
+            description = tool.get("description", "")
+            parameters = tool.get("parameters", {"type": "object", "properties": {}})
+        else:
+            name = register_tool_kind(tool.get("name"), kind, context, param="tools")
+            description = tool.get("description", "")
+            parameters = tool.get("parameters", {"type": "object", "properties": {}})
+
+        if not isinstance(description, str):
+            raise AdapterError("tool description must be a string", param=f"{tool_param}.description")
+        if not isinstance(parameters, dict):
+            raise AdapterError("tool parameters must be an object", param=f"{tool_param}.parameters")
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        executable_names.add(name)
+
+        if kind == "custom":
+            custom_format = tool.get("format", {})
+            description = (
+                f"{description}\n\n" if description else ""
+            ) + f"Original custom tool format: {stable_json(custom_format)}"
+            parameters = {
+                "type": "object",
+                "properties": {"input": {"type": "string"}},
+                "required": ["input"],
+                "additionalProperties": False,
+            }
+
+        function: dict[str, Any] = {
+            "name": name,
+            "description": description,
+            "parameters": deepcopy(parameters),
+        }
+        if kind == "function" and "strict" in tool:
+            if not isinstance(tool["strict"], bool):
+                raise AdapterError("tool strict must be a boolean", param=f"{tool_param}.strict")
+            function["strict"] = tool["strict"]
+        converted.append({"type": "function", "function": function})
+
+    converted_choice: Any = None
+    if tool_choice is None:
+        return converted, converted_choice
+    if isinstance(tool_choice, str):
+        if tool_choice not in {"auto", "none", "required"}:
+            raise AdapterError("unsupported tool_choice", param="tool_choice")
+        if tool_choice == "required" and not converted:
+            raise AdapterError("tool_choice=required has no executable tools", param="tool_choice")
+        if tool_choice == "auto" and not converted:
+            return converted, None
+        return converted, tool_choice
+    if not isinstance(tool_choice, dict):
+        raise AdapterError("tool_choice must be a string or object", param="tool_choice")
+
+    choice_type = tool_choice.get("type")
+    if choice_type == "tool_search":
+        choice_name = TOOL_SEARCH_PROXY_NAME
+    elif choice_type in {"function", "custom"}:
+        choice_name = tool_choice.get("name")
+    else:
+        raise AdapterError("forced hosted or unknown tools cannot be executed", param="tool_choice")
+    if not isinstance(choice_name, str) or choice_name not in executable_names:
+        raise AdapterError("forced tool is not available to the Chat upstream", param="tool_choice")
+    return converted, {"type": "function", "function": {"name": choice_name}}
+
+
+def serialize_chat_tool_arguments(value: Any) -> str:
+    if isinstance(value, str):
+        try:
+            json.loads(value)
+        except (TypeError, ValueError):
+            return stable_json(value)
+        return value
+    return stable_json(value)
+
+
+def convert_call_item_to_chat(
+    item: dict[str, Any],
+    context: ResponsesRequestContext,
+    *,
+    param: str,
+) -> dict[str, Any]:
+    item_type = item.get("type")
+    call_id = item.get("call_id") or item.get("id")
+    if not isinstance(call_id, str) or not call_id:
+        raise AdapterError("tool call requires call_id", param=f"{param}.call_id")
+
+    if item_type == "function_call":
+        name = register_tool_kind(item.get("name"), "function", context, param=f"{param}.name")
+        arguments = serialize_chat_tool_arguments(item.get("arguments", {}))
+    elif item_type == "custom_tool_call":
+        name = register_tool_kind(item.get("name"), "custom", context, param=f"{param}.name")
+        custom_input = item.get("input", "")
+        if not isinstance(custom_input, str):
+            raise AdapterError("custom tool input must be a string", param=f"{param}.input")
+        arguments = stable_json({"input": custom_input})
+    elif item_type == "tool_search_call":
+        name = register_tool_kind(
+            TOOL_SEARCH_PROXY_NAME,
+            "tool_search",
+            context,
+            param=f"{param}.type",
+        )
+        arguments = serialize_chat_tool_arguments(item.get("arguments", {}))
+    else:
+        raise AdapterError("unsupported tool call item", param=f"{param}.type")
+
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def register_tool_search_output_tools(
+    item: dict[str, Any],
+    context: ResponsesRequestContext,
+    *,
+    param: str,
+) -> None:
+    tools = item.get("tools")
+    if not isinstance(tools, list):
+        raise AdapterError("tool_search_output.tools must be an array", param=f"{param}.tools")
+    for index, tool in enumerate(tools):
+        tool_param = f"{param}.tools[{index}]"
+        if not isinstance(tool, dict):
+            raise AdapterError("loaded tool must be an object", param=tool_param)
+        kind = tool.get("type")
+        if kind not in {"function", "custom"}:
+            context.warnings.append(f"dropped_loaded_tool:{kind or 'unknown'}")
+            continue
+        register_tool_kind(tool.get("name"), kind, context, param=f"{tool_param}.name")
+
+
+def convert_call_output_to_chat(
+    item: dict[str, Any],
+    context: ResponsesRequestContext,
+    *,
+    param: str,
+) -> dict[str, Any]:
+    call_id = item.get("call_id")
+    if not isinstance(call_id, str) or not call_id:
+        raise AdapterError("tool output requires call_id", param=f"{param}.call_id")
+    if item.get("type") == "tool_search_output":
+        register_tool_search_output_tools(item, context, param=param)
+        execution = item.get("execution", "client")
+        if execution != "client":
+            raise AdapterError("only client tool-search output is supported", param=f"{param}.execution")
+        content = stable_json({"execution": execution, "tools": item["tools"]})
+    else:
+        output = item.get("output", "")
+        content = output if isinstance(output, str) else stable_json(output)
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
+def convert_response_input(
+    input_value: Any,
+    context: ResponsesRequestContext,
+) -> list[dict[str, Any]]:
     if input_value is None:
         return []
     if isinstance(input_value, str):
@@ -713,12 +930,38 @@ def convert_response_input(input_value: Any) -> list[dict[str, Any]]:
         raise AdapterError("input must be a string or array", param="input")
 
     messages: list[dict[str, Any]] = []
+    pending_tool_calls: list[dict[str, Any]] = []
+
+    def flush_tool_calls() -> None:
+        if pending_tool_calls:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": list(pending_tool_calls),
+                }
+            )
+            pending_tool_calls.clear()
+
     for index, item in enumerate(input_value):
         item_param = f"input[{index}]"
         if not isinstance(item, dict):
             raise AdapterError("input item must be an object", param=item_param)
         item_type = item.get("type")
         if item_type == "reasoning":
+            continue
+        if item_type in {"function_call", "custom_tool_call", "tool_search_call"}:
+            pending_tool_calls.append(
+                convert_call_item_to_chat(item, context, param=item_param)
+            )
+            continue
+        flush_tool_calls()
+        if item_type in {
+            "function_call_output",
+            "custom_tool_call_output",
+            "tool_search_output",
+        }:
+            messages.append(convert_call_output_to_chat(item, context, param=item_param))
             continue
         if item_type != "message":
             raise AdapterError("unsupported Responses input item", param=f"{item_param}.type")
@@ -736,6 +979,7 @@ def convert_response_input(input_value: Any) -> list[dict[str, Any]]:
                 ),
             }
         )
+    flush_tool_calls()
     return messages
 
 
@@ -820,23 +1064,29 @@ def responses_to_chat_request(
         stream=stream,
     )
 
+    converted_tools, converted_tool_choice = convert_response_tools(
+        body.get("tools"),
+        body.get("tool_choice"),
+        context,
+    )
+
     messages: list[dict[str, Any]] = []
     if "instructions" in body:
         instructions = body["instructions"]
         if not isinstance(instructions, str):
             raise AdapterError("instructions must be a string", param="instructions")
         messages.append({"role": "system", "content": instructions})
-    messages.extend(convert_response_input(body.get("input")))
-
-    tools = body.get("tools")
-    if tools not in (None, []):
-        raise AdapterError("tool conversion not initialized", param="tools")
+    messages.extend(convert_response_input(body.get("input"), context))
 
     chat_body: dict[str, Any] = {
         "model": upstream_model,
         "messages": messages,
         "stream": stream,
     }
+    if converted_tools:
+        chat_body["tools"] = converted_tools
+    if converted_tool_choice is not None:
+        chat_body["tool_choice"] = converted_tool_choice
 
     reasoning = body.get("reasoning")
     if reasoning is not None:

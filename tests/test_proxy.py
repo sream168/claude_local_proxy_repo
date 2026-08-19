@@ -618,11 +618,200 @@ class ResponsesRequestTests(unittest.TestCase):
                     responses_to_chat_request(body, {}, self.compat)
                 self.assertEqual(caught.exception.param, param)
 
-    def test_non_empty_tools_are_deferred_to_tool_conversion_task(self) -> None:
-        with self.assertRaisesRegex(AdapterError, "tool conversion not initialized") as caught:
+    def test_empty_tools_are_omitted(self) -> None:
+        chat_body, _ = responses_to_chat_request(
+            {"model": "gpt-5.5", "input": "hello", "tools": []},
+            {},
+            self.compat,
+        )
+        self.assertNotIn("tools", chat_body)
+
+
+class ToolConversionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.compat = deepcopy(DEFAULT_CONFIG["compat"]["openai"]["responses_to_chat"])
+
+    def test_function_definition_call_output_and_choice_round_trip(self) -> None:
+        body = load_fixture("function_round_trip.json")
+        chat_body, context = responses_to_chat_request(body, {}, self.compat)
+
+        self.assertEqual(
+            chat_body["tools"],
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "exec_command",
+                        "description": "Run a command",
+                        "parameters": body["tools"][0]["parameters"],
+                        "strict": False,
+                    },
+                }
+            ],
+        )
+        self.assertEqual(
+            chat_body["tool_choice"],
+            {"type": "function", "function": {"name": "exec_command"}},
+        )
+        self.assertEqual(context.tool_kinds["exec_command"], "function")
+        self.assertEqual(chat_body["messages"][1]["role"], "assistant")
+        self.assertEqual(
+            chat_body["messages"][1]["tool_calls"],
+            [
+                {
+                    "id": "call_fn",
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": "{\"cmd\":\"pwd\"}"},
+                }
+            ],
+        )
+        self.assertEqual(
+            chat_body["messages"][2],
+            {"role": "tool", "tool_call_id": "call_fn", "content": "/tmp/project"},
+        )
+
+    def test_custom_tool_uses_required_input_wrapper_and_unambiguous_history(self) -> None:
+        body = load_fixture("custom_round_trip.json")
+        chat_body, context = responses_to_chat_request(body, {}, self.compat)
+
+        function = chat_body["tools"][0]["function"]
+        self.assertEqual(function["name"], "apply_patch")
+        self.assertIn('Original custom tool format: {"type":"text"}', function["description"])
+        self.assertEqual(
+            function["parameters"],
+            {
+                "type": "object",
+                "properties": {"input": {"type": "string"}},
+                "required": ["input"],
+                "additionalProperties": False,
+            },
+        )
+        self.assertEqual(context.tool_kinds["apply_patch"], "custom")
+        self.assertEqual(
+            chat_body["tool_choice"],
+            {"type": "function", "function": {"name": "apply_patch"}},
+        )
+        self.assertEqual(
+            chat_body["messages"][0]["tool_calls"][0]["function"]["arguments"],
+            '{"input":"*** Begin Patch\\n*** End Patch"}',
+        )
+        self.assertEqual(
+            chat_body["messages"][1],
+            {"role": "tool", "tool_call_id": "call_custom", "content": "Done!"},
+        )
+
+    def test_client_tool_search_wrapper_and_dynamic_registration(self) -> None:
+        body = load_fixture("tool_search_round_trip.json")
+        chat_body, context = responses_to_chat_request(body, {}, self.compat)
+
+        self.assertEqual(len(chat_body["tools"]), 1)
+        wrapper = chat_body["tools"][0]["function"]
+        self.assertEqual(wrapper["name"], "codex_tool_search_proxy")
+        self.assertEqual(wrapper["parameters"], body["tools"][0]["parameters"])
+        self.assertEqual(
+            chat_body["tool_choice"],
+            {"type": "function", "function": {"name": "codex_tool_search_proxy"}},
+        )
+        self.assertEqual(context.tool_kinds["codex_tool_search_proxy"], "tool_search")
+        self.assertEqual(context.tool_kinds["dynamic_fn"], "function")
+        self.assertEqual(context.tool_kinds["dynamic_custom"], "custom")
+        self.assertEqual(
+            [tool["function"]["name"] for tool in chat_body["tools"]],
+            ["codex_tool_search_proxy"],
+        )
+        self.assertEqual(
+            chat_body["messages"][0]["tool_calls"][0],
+            {
+                "id": "call_search",
+                "type": "function",
+                "function": {
+                    "name": "codex_tool_search_proxy",
+                    "arguments": '{"query":"repository tools"}',
+                },
+            },
+        )
+        self.assertEqual(
+            chat_body["messages"][1],
+            {
+                "role": "tool",
+                "tool_call_id": "call_search",
+                "content": json.dumps(
+                    {"execution": "client", "tools": body["input"][1]["tools"]},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            },
+        )
+
+    def test_adjacent_assistant_tool_calls_are_aggregated(self) -> None:
+        body = {
+            "model": "gpt-5.5",
+            "tools": [
+                {"type": "function", "name": "f", "parameters": {"type": "object"}},
+                {"type": "custom", "name": "c", "format": {"type": "text"}},
+            ],
+            "input": [
+                {"type": "function_call", "call_id": "call_f", "name": "f", "arguments": "{}"},
+                {"type": "custom_tool_call", "call_id": "call_c", "name": "c", "input": "raw"},
+                {"type": "function_call_output", "call_id": "call_f", "output": "f-out"},
+                {"type": "custom_tool_call_output", "call_id": "call_c", "output": "c-out"},
+            ],
+        }
+        chat_body, _ = responses_to_chat_request(body, {}, self.compat)
+        self.assertEqual(chat_body["messages"][0]["role"], "assistant")
+        self.assertEqual(
+            [call["id"] for call in chat_body["messages"][0]["tool_calls"]],
+            ["call_f", "call_c"],
+        )
+        self.assertEqual([message["role"] for message in chat_body["messages"]], ["assistant", "tool", "tool"])
+
+    def test_hosted_tools_are_dropped_only_when_not_forced(self) -> None:
+        body = {
+            "model": "gpt-5.5",
+            "input": "hello",
+            "tools": [{"type": "web_search", "search_context_size": "medium"}],
+            "tool_choice": "auto",
+        }
+        chat_body, context = responses_to_chat_request(body, {}, self.compat)
+        self.assertNotIn("tools", chat_body)
+        self.assertNotIn("tool_choice", chat_body)
+        self.assertEqual(context.warnings, ["dropped_hosted_tool:web_search"])
+
+        body["tool_choice"] = {"type": "web_search"}
+        with self.assertRaises(AdapterError) as caught:
+            responses_to_chat_request(body, {}, self.compat)
+        self.assertEqual(caught.exception.param, "tool_choice")
+
+    def test_required_choice_rejects_when_no_executable_tool_remains(self) -> None:
+        with self.assertRaises(AdapterError) as caught:
             responses_to_chat_request(
-                {"model": "gpt-5.5", "input": "hello", "tools": [{"type": "function", "name": "f"}]},
+                {
+                    "model": "gpt-5.5",
+                    "input": "hello",
+                    "tools": [{"type": "web_search"}],
+                    "tool_choice": "required",
+                },
                 {},
                 self.compat,
             )
-        self.assertEqual(caught.exception.param, "tools")
+        self.assertEqual(caught.exception.param, "tool_choice")
+
+    def test_reserved_and_conflicting_names_are_rejected(self) -> None:
+        cases = [
+            [
+                {"type": "function", "name": "codex_tool_search_proxy", "parameters": {}},
+            ],
+            [
+                {"type": "function", "name": "same", "parameters": {}},
+                {"type": "custom", "name": "same", "format": {"type": "text"}},
+            ],
+        ]
+        for tools in cases:
+            with self.subTest(tools=tools):
+                with self.assertRaises(AdapterError) as caught:
+                    responses_to_chat_request(
+                        {"model": "gpt-5.5", "input": "hello", "tools": tools},
+                        {},
+                        self.compat,
+                    )
+                self.assertEqual(caught.exception.param, "tools")

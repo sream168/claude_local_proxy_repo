@@ -1,0 +1,47 @@
+{
+  "model": "gpt-5.5",
+  "tools": [
+    {
+      "type": "tool_search",
+      "execution": "client",
+      "description": "Find deferred tools",
+      "parameters": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "input": [
+    {
+      "type": "tool_search_call",
+      "id": "tsc_search",
+      "call_id": "call_search",
+      "arguments": {"query": "repository tools"},
+      "execution": "client",
+      "status": "completed"
+    },
+    {
+      "type": "tool_search_output",
+      "call_id": "call_search",
+      "execution": "client",
+      "status": "completed",
+      "tools": [
+        {
+          "type": "function",
+          "name": "dynamic_fn",
+          "description": "Loaded function",
+          "parameters": {"type": "object", "properties": {}}
+        },
+        {
+          "type": "custom",
+          "name": "dynamic_custom",
+          "description": "Loaded custom tool",
+          "format": {"type": "text"}
+        }
+      ]
+    }
+  ],
+  "tool_choice": {"type": "tool_search"}
+}
