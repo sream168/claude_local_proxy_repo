@@ -6,8 +6,8 @@ import secrets
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import urljoin
+from typing import Any, Callable, Optional
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 import uvicorn
@@ -20,7 +20,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "listen_host": "127.0.0.1",
     "listen_port": 4000,
     "timeout_seconds": 600,
+    "max_request_body_bytes": 32 * 1024 * 1024,
     "allow_insecure_upstream_tls": True,
+    "http_client": {
+        "connect_timeout_seconds": 10,
+        "read_timeout_seconds": None,
+        "write_timeout_seconds": 60,
+        "pool_timeout_seconds": 10,
+        "max_connections": 100,
+        "max_keepalive_connections": 20,
+        "keepalive_expiry_seconds": 30,
+    },
     # 出站代理：本地代理 -> 第三方上游 这一跳是否走 http(s) 代理
     # enabled=false 或未配置 url 时，行为与旧版本一致（直连）
     "outbound_proxy": {
@@ -47,7 +57,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "accept_x_api_key": True,
     },
     "model_map": {
-        "openai": {},
+        "openai": {
+            "gpt-5.5": "gpt-5.5",
+            "gpt-5.4": "gpt-5.4",
+        },
         "anthropic": {},
     },
     "compat": {
@@ -58,6 +71,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "default_chunk_object": "chat.completion.chunk",
             "default_list_object": "list",
             "default_response_object": "response",
+            "responses_to_chat": {
+                "enabled": True,
+                "chat_completions_path": "chat/completions",
+                "reasoning_effort_map": {
+                    "xhigh": "xhigh",
+                    "high": "high",
+                },
+                "retry_without_unsupported_optional_fields": True,
+                "send_stream_options": False,
+                "pass_store": False,
+                "pass_prompt_cache_key": False,
+            },
         },
         "anthropic": {
             "default_message_type": "message",
@@ -74,6 +99,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
 @dataclass
 class ProxyConfig:
     data: dict[str, Any] = field(default_factory=lambda: deepcopy(DEFAULT_CONFIG))
+
+    def __post_init__(self) -> None:
+        self.validate()
 
     @classmethod
     def load(cls, path: str | os.PathLike[str]) -> "ProxyConfig":
@@ -98,6 +126,36 @@ class ProxyConfig:
         return int(self.data["timeout_seconds"])
 
     @property
+    def max_request_body_bytes(self) -> int:
+        return int(self.data["max_request_body_bytes"])
+
+    @property
+    def responses_to_chat(self) -> dict[str, Any]:
+        return self.data["compat"]["openai"]["responses_to_chat"]
+
+    @property
+    def httpx_timeout(self) -> httpx.Timeout:
+        client_cfg = self.data["http_client"]
+        read_timeout = client_cfg["read_timeout_seconds"]
+        if read_timeout is None:
+            read_timeout = self.timeout_seconds
+        return httpx.Timeout(
+            connect=float(client_cfg["connect_timeout_seconds"]),
+            read=float(read_timeout),
+            write=float(client_cfg["write_timeout_seconds"]),
+            pool=float(client_cfg["pool_timeout_seconds"]),
+        )
+
+    @property
+    def httpx_limits(self) -> httpx.Limits:
+        client_cfg = self.data["http_client"]
+        return httpx.Limits(
+            max_connections=int(client_cfg["max_connections"]),
+            max_keepalive_connections=int(client_cfg["max_keepalive_connections"]),
+            keepalive_expiry=float(client_cfg["keepalive_expiry_seconds"]),
+        )
+
+    @property
     def verify_tls(self) -> bool:
         return not bool(self.data.get("allow_insecure_upstream_tls", False))
 
@@ -116,6 +174,111 @@ class ProxyConfig:
     def trust_env(self) -> bool:
         cfg = self.data.get("outbound_proxy") or {}
         return bool(cfg.get("trust_env", False))
+
+    def validate(self) -> None:
+        if not isinstance(self.data, dict):
+            raise ValueError("config root must be a mapping")
+
+        for protocol in ("openai", "anthropic"):
+            upstream = (self.data.get("upstreams") or {}).get(protocol)
+            if not isinstance(upstream, dict):
+                raise ValueError(f"upstreams.{protocol} must be a mapping")
+            base_url = upstream.get("base_url")
+            parsed = urlsplit(base_url if isinstance(base_url, str) else "")
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError(f"upstreams.{protocol}.base_url must be an http(s) URL with a host")
+
+        model_maps = self.data.get("model_map")
+        if not isinstance(model_maps, dict):
+            raise ValueError("model_map must be a mapping")
+        for protocol in ("openai", "anthropic"):
+            mapping = model_maps.get(protocol)
+            if not isinstance(mapping, dict):
+                raise ValueError(f"model_map.{protocol} must be a mapping")
+            if any(not isinstance(k, str) or not k or not isinstance(v, str) or not v for k, v in mapping.items()):
+                raise ValueError(f"model_map.{protocol} keys and values must be non-empty strings")
+
+        max_body = self.data.get("max_request_body_bytes")
+        self._validate_positive_number(max_body, "max_request_body_bytes", integer=True)
+        self._validate_positive_number(self.data.get("timeout_seconds"), "timeout_seconds")
+
+        client_cfg = self.data.get("http_client")
+        if not isinstance(client_cfg, dict):
+            raise ValueError("http_client must be a mapping")
+        for name in (
+            "connect_timeout_seconds",
+            "write_timeout_seconds",
+            "pool_timeout_seconds",
+            "keepalive_expiry_seconds",
+        ):
+            self._validate_positive_number(client_cfg.get(name), f"http_client.{name}")
+        if client_cfg.get("read_timeout_seconds") is not None:
+            self._validate_positive_number(
+                client_cfg.get("read_timeout_seconds"),
+                "http_client.read_timeout_seconds",
+            )
+        for name in ("max_connections", "max_keepalive_connections"):
+            self._validate_positive_number(client_cfg.get(name), f"http_client.{name}", integer=True)
+        if client_cfg["max_keepalive_connections"] > client_cfg["max_connections"]:
+            raise ValueError("http_client.max_keepalive_connections cannot exceed max_connections")
+
+        compat = ((self.data.get("compat") or {}).get("openai") or {}).get("responses_to_chat")
+        if not isinstance(compat, dict):
+            raise ValueError("compat.openai.responses_to_chat must be a mapping")
+        for name in (
+            "enabled",
+            "retry_without_unsupported_optional_fields",
+            "send_stream_options",
+            "pass_store",
+            "pass_prompt_cache_key",
+        ):
+            if not isinstance(compat.get(name), bool):
+                raise ValueError(f"compat.openai.responses_to_chat.{name} must be a boolean")
+
+        endpoint = compat.get("chat_completions_path")
+        endpoint_parts = urlsplit(endpoint if isinstance(endpoint, str) else "")
+        endpoint_segments = endpoint_parts.path.split("/")
+        if (
+            not isinstance(endpoint, str)
+            or not endpoint.strip()
+            or endpoint.startswith("/")
+            or endpoint_parts.scheme
+            or endpoint_parts.netloc
+            or endpoint_parts.query
+            or endpoint_parts.fragment
+            or ".." in endpoint_segments
+        ):
+            raise ValueError("compat.openai.responses_to_chat.chat_completions_path must be a safe relative path")
+
+        effort_map = compat.get("reasoning_effort_map")
+        allowed_efforts = {"none", "minimal", "low", "medium", "high", "xhigh"}
+        if not isinstance(effort_map, dict) or any(
+            not isinstance(source, str)
+            or source not in allowed_efforts
+            or (target is not None and (not isinstance(target, str) or target not in allowed_efforts))
+            for source, target in (effort_map.items() if isinstance(effort_map, dict) else ())
+        ):
+            raise ValueError(
+                "compat.openai.responses_to_chat.reasoning_effort_map contains an unsupported effort"
+            )
+
+        local_auth = self.data.get("local_auth")
+        if not isinstance(local_auth, dict):
+            raise ValueError("local_auth must be a mapping")
+        if not isinstance(local_auth.get("enabled"), bool):
+            raise ValueError("local_auth.enabled must be a boolean")
+        api_keys = local_auth.get("api_keys")
+        if not isinstance(api_keys, list):
+            raise ValueError("local_auth.api_keys must be a list")
+        if local_auth["enabled"] and not any(isinstance(key, str) and key.strip() for key in api_keys):
+            raise ValueError("local_auth.api_keys must contain at least one non-empty key when enabled")
+
+    @staticmethod
+    def _validate_positive_number(value: Any, name: str, *, integer: bool = False) -> None:
+        expected = int if integer else (int, float)
+        if isinstance(value, bool) or not isinstance(value, expected) or value <= 0:
+            kind = "positive integer" if integer else "positive number"
+            raise ValueError(f"{name} must be a {kind}")
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -151,7 +314,7 @@ def require_local_auth(request: Request, cfg: ProxyConfig) -> None:
     if not local_auth.get("enabled", False):
         return
 
-    valid_keys = {str(x).strip() for x in (local_auth.get("api_keys", []) or []) if str(x).strip()}
+    valid_keys = [str(x).strip() for x in (local_auth.get("api_keys", []) or []) if str(x).strip()]
     if not valid_keys:
         raise HTTPException(status_code=500, detail="local_auth.enabled=true but no local_auth.api_keys configured")
 
@@ -164,16 +327,44 @@ def require_local_auth(request: Request, cfg: ProxyConfig) -> None:
     if not presented and local_auth.get("accept_x_api_key", True) and x_api_key:
         presented = x_api_key.strip()
 
-    if not presented or presented not in valid_keys:
+    if not presented or not any(secrets.compare_digest(presented, key) for key in valid_keys):
         raise HTTPException(status_code=401, detail="invalid local proxy api key")
+
+
+HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+
+def hop_by_hop_header_names(headers: Any) -> set[str]:
+    blocked = set(HOP_BY_HOP_HEADERS)
+    if hasattr(headers, "getlist"):
+        connection_values = headers.getlist("connection")
+    elif hasattr(headers, "get_list"):
+        connection_values = headers.get_list("connection")
+    else:
+        value = headers.get("connection", "") if hasattr(headers, "get") else ""
+        connection_values = [value] if value else []
+    for value in connection_values:
+        blocked.update(token.strip().lower() for token in value.split(",") if token.strip())
+    return blocked
 
 
 def filter_headers_for_upstream(request: Request, auth_header: Optional[str], x_api_key: Optional[str]) -> dict[str, str]:
     passthrough: dict[str, str] = {}
-    blocked = {
+    blocked = hop_by_hop_header_names(request.headers) | {
         "host",
         "content-length",
-        "connection",
         "accept-encoding",
     }
     for k, v in request.headers.items():
@@ -305,11 +496,14 @@ def estimate_anthropic_tokens(body: dict[str, Any]) -> int:
 
 def extract_response_headers(headers: httpx.Headers) -> dict[str, str]:
     allowed: dict[str, str] = {}
+    blocked = hop_by_hop_header_names(headers) | {
+        "content-length",
+        "content-encoding",
+        "set-cookie",
+    }
     for key, value in headers.items():
         lk = key.lower()
-        if lk in {"content-length", "transfer-encoding", "connection", "content-encoding"}:
-            continue
-        if lk == "set-cookie":
+        if lk in blocked:
             continue
         allowed[key] = value
     return allowed
@@ -327,11 +521,35 @@ def build_upstream_error(response: httpx.Response) -> Response:
     )
 
 
-async def read_request_body(request: Request) -> tuple[Any, bytes | None]:
+def validate_content_length(raw_headers: list[tuple[bytes, bytes]], limit: int) -> None:
+    values = [value for name, value in raw_headers if name.lower() == b"content-length"]
+    if not values:
+        return
+    if len(values) != 1:
+        raise HTTPException(status_code=400, detail="invalid content-length header")
+    try:
+        value = values[0].decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="invalid content-length header") from exc
+    if not value or any(character not in "0123456789" for character in value):
+        raise HTTPException(status_code=400, detail="invalid content-length header")
+    if int(value) > limit:
+        raise HTTPException(status_code=413, detail="request body too large")
+
+
+async def read_request_body(request: Request, cfg: ProxyConfig) -> tuple[Any, bytes | None]:
     if request.method not in {"POST", "PUT", "PATCH"}:
         return None, None
 
-    raw = await request.body()
+    validate_content_length(request.scope.get("headers", []), cfg.max_request_body_bytes)
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > cfg.max_request_body_bytes:
+            raise HTTPException(status_code=413, detail="request body too large")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
     if not raw:
         return None, None
 
@@ -354,8 +572,13 @@ class ClientPool:
     避免每次请求都握手建连；同时为不同协议允许走不同出站代理。
     """
 
-    def __init__(self, cfg: ProxyConfig) -> None:
+    def __init__(
+        self,
+        cfg: ProxyConfig,
+        client_factory: Callable[..., httpx.AsyncClient] = httpx.AsyncClient,
+    ) -> None:
         self._cfg = cfg
+        self._client_factory = client_factory
         self._clients: dict[tuple[bool, Optional[str], bool], httpx.AsyncClient] = {}
 
     def get(self, protocol: str) -> httpx.AsyncClient:
@@ -364,7 +587,8 @@ class ClientPool:
         client = self._clients.get(key)
         if client is None or client.is_closed:
             kwargs: dict[str, Any] = {
-                "timeout": self._cfg.timeout_seconds,
+                "timeout": self._cfg.httpx_timeout,
+                "limits": self._cfg.httpx_limits,
                 "verify": self._cfg.verify_tls,
                 "trust_env": self._cfg.trust_env,
             }
@@ -377,7 +601,7 @@ class ClientPool:
                         detail=f"unsupported outbound_proxy scheme: {proxy_url!r}; only http/https are supported",
                     )
                 kwargs["proxy"] = proxy_url
-            client = httpx.AsyncClient(**kwargs)
+            client = self._client_factory(**kwargs)
             self._clients[key] = client
         return client
 
@@ -435,7 +659,7 @@ def should_stream_passthrough(protocol: str, method: str, path: str, body_json: 
 async def proxy_request(protocol: str, path: str, request: Request, cfg: ProxyConfig, pool: ClientPool) -> Response:
     require_local_auth(request, cfg)
     upstream = cfg.data["upstreams"][protocol]
-    body_json, body_raw = await read_request_body(request)
+    body_json, body_raw = await read_request_body(request, cfg)
 
     if isinstance(body_json, dict):
         model_map = cfg.data.get("model_map", {}).get(protocol, {}) or {}
