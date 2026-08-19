@@ -213,7 +213,7 @@ tool-search 没有专用 arguments delta/done 事件，只发送 `response.outpu
 - 不在错误或日志中输出 Authorization、X-Api-Key、完整 prompt、图片内容或工具输出。
 - hosted tool 在 `tool_choice=auto` 时可以按 best-effort 策略删除并记录 warning。若 `tool_choice` 明确指定被删除的 hosted tool，或者 `tool_choice=required` 且删除后没有可执行工具，则返回 `400`；不得把必需工具调用静默变成纯文本生成。
 - 不自动重试可能已经执行的 POST。
-- 如果上游以 `400/422` 明确指出某个可选参数不支持，可删除命中的 `verbosity`、`reasoning_effort`、`stream_options`、`store` 或 `prompt_cache_key` 并重试一次。
+- 如果上游以 `400/422` 明确指出某个可选参数不支持，可删除命中的 `verbosity`、`reasoning_effort`、`parallel_tool_calls`、`stream_options`、`store` 或 `prompt_cache_key` 并重试一次。
 - 不因 429、5xx、读取超时或流中断自动重试，避免重复生成和计费；由 Codex CLI 自己执行上层重试。
 - Responses compact、background 等无法在 Chat 上游实现的操作返回清晰的 `501/400`，不返回伪造结果。
 
