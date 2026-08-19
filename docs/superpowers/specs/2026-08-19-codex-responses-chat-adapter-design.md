@@ -98,20 +98,32 @@ Codex CLI 使用 Responses wire API，请求 `/v1/responses`，并消费 Respons
 | `function_call_output` | `tool` message |
 | `custom_tool_call` | assistant `tool_calls`，并在上下文记录 custom 类型 |
 | `custom_tool_call_output` | `tool` message |
+| `tool_search_call` | assistant `tool_calls`，使用内部保留的 wrapper 名称 |
+| `tool_search_output` | `tool` message，content 为加载到的工具定义 JSON |
 | reasoning item | 不发送给 Chat 上游；文本之外的加密推理内容忽略 |
 
-连续的 assistant tool call items 应合并成合法的 assistant message。工具输出通过 `call_id` 与对应工具调用关联。
+连续的 assistant tool call items 应合并成合法的 assistant message。工具输出通过 `call_id` 与对应工具调用关联。`tool_search_output.tools` 除了作为 tool message content 发送，还用于更新本次请求的工具登记表；真正可供模型调用的工具仍以当前请求顶层 `tools` 为准。
 
 只有 `file_id` 的图片无法在 Chat 请求中安全展开，返回 `400` 并指出字段位置。无法表达且会改变语义的输入不伪装为成功。
+
+Chat 上游不具备 Responses 服务端会话状态，因此请求只要包含 `previous_response_id` 或 `conversation` 就返回 `400`。代理不尝试猜测同时出现的 `input` 是否包含完整历史；Codex 的无状态路径必须重放消息和工具 Items，并省略这些服务端状态字段。
 
 ### 6.2 工具
 
 - Responses function tool 转换为标准 Chat function tool。
-- Responses custom tool 包装为标准 Chat function tool，参数 schema 至少包含字符串字段 `input`。
-- 客户端 tool-search 工具包装为标准 Chat function tool。
+- Responses custom tool 包装为标准 Chat function tool，参数 schema 固定为 `{input: string}`。
+- 客户端 tool-search 工具包装为标准 Chat function tool。Chat function 使用内部保留名称 `codex_tool_search_proxy`，description 使用原始 description，parameters 使用原始 tool-search parameters；该名称与用户工具冲突时返回 `400`。
 - Chat 不可执行的 hosted tools（例如 hosted web search）从上游工具列表移除并记录不含敏感内容的 warning。
 - 工具名称重复且原始类型冲突时返回 `400`，避免响应无法无歧义地还原。
 - custom tool 的 grammar/format 不能完整表达时，将约束摘要附加到 function 描述；响应阶段再把 `{"input": "..."}` 解包为 custom tool 原始输入。
+
+tool-search 的往返 wire contract 固定如下：
+
+- Chat 上游调用 `codex_tool_search_proxy` 时，代理生成 Responses output item：`{id, type: "tool_search_call", call_id, arguments, execution: "client", status}`。
+- `arguments` 优先解析为 JSON 值；不是合法 JSON 时保留字符串，符合 Responses 的 untyped 定义。
+- 非流式响应直接输出 status `completed` 的 item。
+- 流式响应没有专用的官方 tool-search arguments delta 事件。代理先发 `response.output_item.added`，其中 item 为 status `in_progress` 且 `arguments` 为 `{}`；参数收齐后发 `response.output_item.done`，其中 item 包含完整 arguments 和 status `completed`。
+- Codex 下一轮发回 `{type: "tool_search_output", call_id, execution: "client", tools: [...]}` 时，代理转换为相同 `tool_call_id` 的 Chat tool message，content 为稳定 JSON 序列化后的 `{execution, tools}`。
 
 ### 6.3 参数
 
@@ -121,7 +133,9 @@ Codex CLI 使用 Responses wire API，请求 `/v1/responses`，并消费 Respons
 | `reasoning.effort` | `reasoning_effort`，再应用配置映射 |
 | `max_output_tokens` | `max_completion_tokens` |
 | `text.verbosity` | `verbosity` |
-| `text.format` | `response_format` |
+| `text.format.type=text` | 不发送 `response_format` |
+| `text.format.type=json_object` | `response_format: {type: "json_object"}` |
+| `text.format.type=json_schema` | `response_format: {type: "json_schema", json_schema: {name, schema, strict, description?}}` |
 | `stream` | `stream` |
 | `parallel_tool_calls` | `parallel_tool_calls` |
 | `tool_choice` | 转换为 Chat tool choice |
@@ -130,7 +144,7 @@ Codex CLI 使用 Responses wire API，请求 `/v1/responses`，并消费 Respons
 
 未知 Responses 字段默认不发送，避免老旧第三方 API 因额外字段失败。
 
-如果存在 `previous_response_id` 且同时提供完整 `input`，忽略 ID 并使用完整上下文；如果只有 ID 而本地无法恢复上下文，返回明确的 `400`。
+未知 `text.format.type` 或缺少 json-schema 必填字段时返回 `400`，不静默降级成自由文本。
 
 ## 7. 非流式响应转换
 
@@ -176,12 +190,14 @@ Chat Completion 转成标准 Responses 对象：
 7. `response.output_item.done`
 8. `response.completed` 或 `response.incomplete`
 
-工具调用为每个 `choice index + tool index` 维护独立状态：
+function/custom 工具调用为每个 `choice index + tool index` 维护独立状态：
 
 1. `response.output_item.added`
-2. 多个 `response.function_call_arguments.delta`，或对应 custom/tool-search delta
+2. 多个 `response.function_call_arguments.delta` 或 `response.custom_tool_call_input.delta`
 3. arguments/input done 事件
 4. `response.output_item.done`
+
+tool-search 没有专用 arguments delta/done 事件，只发送 `response.output_item.added` 和包含完整 arguments 的 `response.output_item.done`，与第 6.2 节定义一致。
 
 所有事件带请求内单调递增的 `sequence_number`。文本和工具参数用片段列表累计，并在结束时一次 join，避免平方级字符串复制。
 
@@ -195,6 +211,7 @@ Chat Completion 转成标准 Responses 对象：
 - 保留合理的上游 HTTP 状态码、错误类型、code 和 param。
 - 对错误正文做大小限制；非 JSON 错误转换为安全文本摘要。
 - 不在错误或日志中输出 Authorization、X-Api-Key、完整 prompt、图片内容或工具输出。
+- hosted tool 在 `tool_choice=auto` 时可以按 best-effort 策略删除并记录 warning。若 `tool_choice` 明确指定被删除的 hosted tool，或者 `tool_choice=required` 且删除后没有可执行工具，则返回 `400`；不得把必需工具调用静默变成纯文本生成。
 - 不自动重试可能已经执行的 POST。
 - 如果上游以 `400/422` 明确指出某个可选参数不支持，可删除命中的 `verbosity`、`reasoning_effort`、`stream_options`、`store` 或 `prompt_cache_key` 并重试一次。
 - 不因 429、5xx、读取超时或流中断自动重试，避免重复生成和计费；由 Codex CLI 自己执行上层重试。
@@ -219,9 +236,27 @@ compat:
         xhigh: xhigh
         high: high
       retry_without_unsupported_optional_fields: true
+      send_stream_options: false
+      pass_store: false
+      pass_prompt_cache_key: false
+
+max_request_body_bytes: 33554432
+
+http_client:
+  connect_timeout_seconds: 10
+  read_timeout_seconds: null
+  write_timeout_seconds: 60
+  pool_timeout_seconds: 10
+  max_connections: 100
+  max_keepalive_connections: 20
+  keepalive_expiry_seconds: 30
 ```
 
-`reasoning_effort_map` 的值可以是另一个 effort 字符串，也可以是 null，用于不接受该参数的上游。以后可以只修改 `model_map.openai` 的右侧值，将 Codex 使用的 GPT 别名映射到任意兼容 `/v1/chat/completions` 的模型。
+`reasoning_effort_map` 的值可以是另一个 effort 字符串，也可以是 null，用于不接受该参数的上游。映射后非 null 时发送 `reasoning_effort`。`verbosity` 和 `parallel_tool_calls` 在请求出现时发送，并可在一次兼容降级重试中删除。`store` 和 `prompt_cache_key` 只有对应 `pass_*` 开关为 true 才发送。
+
+`send_stream_options=true` 时，stream 请求增加 `stream_options: {include_usage: true}`；默认 false，以兼容不认识该字段的旧上游。未收到流式 usage 时最终 Responses usage 使用零值兼容结构。开启后若上游以 `400/422` 明确拒绝 `stream_options`，可在一次兼容降级重试中删除。
+
+`http_client.read_timeout_seconds=null` 时沿用现有 `timeout_seconds`，保证旧配置的长响应读取超时语义不变。其他 `http_client` 项使用上面的生产默认值。以后可以只修改 `model_map.openai` 的右侧值，将 Codex 使用的 GPT 别名映射到任意兼容 `/v1/chat/completions` 的模型。
 
 启动时校验：
 
@@ -247,8 +282,8 @@ compat:
 - 本地 key 比较使用 `secrets.compare_digest`。
 - 补齐 hop-by-hop header 过滤。
 - JSON 请求设置可配置大小上限；同时检查 Content-Length 和实际读取长度。
-- `httpx.AsyncClient` 继续按 TLS、代理和 trust_env 维度复用，并增加可配置 `Limits`。
-- 超时拆分为 connect、read、write、pool；旧 `timeout_seconds` 作为兼容 fallback。
+- `httpx.AsyncClient` 继续按 TLS、代理和 trust_env 维度复用，并使用 `http_client.max_connections`、`max_keepalive_connections` 和 `keepalive_expiry_seconds` 构造 `Limits`。
+- 超时拆分为 `http_client.connect/read/write/pool_timeout_seconds`；read 为 null 时旧 `timeout_seconds` 作为兼容 fallback。
 - 使用异步流和背压，不在内存中保存原始上游流。
 - 日志包含 request ID、协议、路由、耗时、状态和异常类别，不含敏感正文。
 - TLS 校验关闭时输出警告，但不擅自改变现有默认配置行为。
@@ -269,6 +304,8 @@ compat:
 - `high`、`xhigh`、配置降级和参数删除
 - 模型映射到非 GPT 名称
 - structured output
+- `previous_response_id` 和 `conversation` 的明确拒绝
+- 被 `tool_choice` 强制选择但已移除的 hosted tool 拒绝
 - 不可转换输入和字段级错误
 
 ### 13.2 响应转换
@@ -299,6 +336,7 @@ compat:
 - OpenAI/Anthropic model map
 - Anthropic messages、count_tokens 和 batch
 - 旧配置合并
+- request size、split timeout、连接池和 Responses 可选参数的全部默认值
 
 ### 13.5 验收
 
@@ -309,6 +347,18 @@ compat:
 - 检查首个 Responses 事件在上游首个 chunk 后立即可见
 - 并发请求和连接复用测试
 - `git diff --check`
+
+### 13.6 规范 fixtures
+
+测试目录保存精简且去敏的 canonical JSON/SSE fixtures：
+
+- 本机 Codex 0.144.6 的文本请求
+- function call 和 function output 往返
+- custom `apply_patch` 调用和输出往返
+- client tool-search call 和 tool-search output 往返
+- text、function、custom、tool-search 的标准 typed SSE 序列
+
+fixtures 只保留协议字段，不保存捕获请求中的系统提示、工作区路径、仓库地址、安装 ID 或鉴权信息。
 
 ## 14. 文档与交付
 
