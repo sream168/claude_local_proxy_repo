@@ -16,6 +16,8 @@ from proxy import (
     ClientPool,
     ProxyConfig,
     ResponsesRequestContext,
+    SSEDecoder,
+    SSEEvent,
     apply_model_map,
     build_app,
     chat_completion_to_response,
@@ -1083,3 +1085,56 @@ class NonStreamingResponseTests(unittest.TestCase):
             [item["type"] for item in response["output"]],
             ["custom_tool_call", "function_call"],
         )
+
+
+class SSEDecoderTests(unittest.TestCase):
+    def test_complete_event_is_decoded(self) -> None:
+        decoder = SSEDecoder()
+        self.assertEqual(
+            decoder.feed(b'data: {"ok":true}\n\n'),
+            [SSEEvent(data='{"ok":true}')],
+        )
+        self.assertEqual(decoder.finish(), [])
+
+    def test_every_byte_boundary_and_done_marker_are_supported(self) -> None:
+        payload = b"data: one\r\n\r\ndata: [DONE]\r\n\r\n"
+        decoder = SSEDecoder()
+        events: list[SSEEvent] = []
+        for byte in payload:
+            events.extend(decoder.feed(bytes([byte])))
+        events.extend(decoder.finish())
+        self.assertEqual(events, [SSEEvent(data="one"), SSEEvent(data="[DONE]")])
+
+    def test_comments_heartbeats_and_unknown_fields_are_ignored(self) -> None:
+        decoder = SSEDecoder()
+        events = decoder.feed(
+            b": heartbeat\n\nretry: 1000\nunknown: ignored\n\ndata: value\n\n"
+        )
+        self.assertEqual(events, [SSEEvent(data="value")])
+
+    def test_multiline_data_event_and_fields_are_preserved(self) -> None:
+        decoder = SSEDecoder()
+        events = decoder.feed(
+            b"id: event-7\nevent: custom\ndata: first\ndata: second\ndata:\n\n"
+        )
+        self.assertEqual(
+            events,
+            [SSEEvent(data="first\nsecond\n", event="custom", event_id="event-7")],
+        )
+
+    def test_empty_data_field_is_a_real_event(self) -> None:
+        decoder = SSEDecoder()
+        self.assertEqual(decoder.feed(b"data:\n\n"), [SSEEvent(data="")])
+
+    def test_finish_dispatches_final_event_without_blank_line(self) -> None:
+        decoder = SSEDecoder()
+        self.assertEqual(decoder.feed(b"event: tail\ndata: final"), [])
+        self.assertEqual(
+            decoder.finish(),
+            [SSEEvent(data="final", event="tail")],
+        )
+
+    def test_invalid_utf8_in_completed_event_is_rejected(self) -> None:
+        decoder = SSEDecoder()
+        with self.assertRaisesRegex(AdapterError, "UTF-8"):
+            decoder.feed(b"data: \xff\n\n")

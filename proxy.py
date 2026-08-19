@@ -1364,6 +1364,90 @@ def chat_completion_to_response(
     )
 
 
+@dataclass(frozen=True)
+class SSEEvent:
+    data: str
+    event: Optional[str] = None
+    event_id: Optional[str] = None
+
+
+class SSEDecoder:
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._data_lines: list[bytes] = []
+        self._event: Optional[bytes] = None
+        self._event_id: Optional[bytes] = None
+
+    def feed(self, chunk: bytes) -> list[SSEEvent]:
+        if not isinstance(chunk, bytes):
+            raise TypeError("SSEDecoder.feed expects bytes")
+        self._buffer.extend(chunk)
+        events: list[SSEEvent] = []
+        while True:
+            newline = self._buffer.find(b"\n")
+            if newline < 0:
+                break
+            line = bytes(self._buffer[:newline])
+            del self._buffer[: newline + 1]
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            event = self._process_line(line)
+            if event is not None:
+                events.append(event)
+        return events
+
+    def finish(self) -> list[SSEEvent]:
+        events: list[SSEEvent] = []
+        if self._buffer:
+            line = bytes(self._buffer)
+            self._buffer.clear()
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            event = self._process_line(line)
+            if event is not None:
+                events.append(event)
+        event = self._dispatch()
+        if event is not None:
+            events.append(event)
+        return events
+
+    def _process_line(self, line: bytes) -> Optional[SSEEvent]:
+        if not line:
+            return self._dispatch()
+        if line.startswith(b":"):
+            return None
+        if b":" in line:
+            field_name, value = line.split(b":", 1)
+            if value.startswith(b" "):
+                value = value[1:]
+        else:
+            field_name, value = line, b""
+        if field_name == b"data":
+            self._data_lines.append(value)
+        elif field_name == b"event":
+            self._event = value
+        elif field_name == b"id" and b"\x00" not in value:
+            self._event_id = value
+        return None
+
+    def _dispatch(self) -> Optional[SSEEvent]:
+        if not self._data_lines:
+            self._event = None
+            self._event_id = None
+            return None
+        try:
+            data = b"\n".join(self._data_lines).decode("utf-8")
+            event = self._event.decode("utf-8") if self._event is not None else None
+            event_id = self._event_id.decode("utf-8") if self._event_id is not None else None
+        except UnicodeDecodeError as exc:
+            raise AdapterError("upstream SSE event is not valid UTF-8", status_code=502) from exc
+        finally:
+            self._data_lines.clear()
+            self._event = None
+            self._event_id = None
+        return SSEEvent(data=data, event=event or None, event_id=event_id)
+
+
 def should_stream_passthrough(protocol: str, method: str, path: str, body_json: Any) -> bool:
     """判断响应是否需要走流式透传，避免大 body 全量进内存。
 
