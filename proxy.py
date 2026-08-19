@@ -551,8 +551,8 @@ async def handle_anthropic_count_tokens(
         raise HTTPException(status_code=502, detail=f"anthropic count_tokens upstream failed: {exc}") from exc
 
 
-def build_app(cfg: ProxyConfig) -> FastAPI:
-    pool = ClientPool(cfg)
+def build_app(cfg: ProxyConfig, pool: Optional[ClientPool] = None) -> FastAPI:
+    pool = pool or ClientPool(cfg)
 
     from contextlib import asynccontextmanager
 
