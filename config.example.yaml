@@ -50,9 +50,7 @@ model_map:
     gpt-5.5: gpt-5.5
     gpt-5.4: gpt-5.4
     # gpt-5.5: vendor/non-gpt-coder-model
-  anthropic:
-    claude-sonnet-4-5: your-anthropic-model-name
-    claude-3-7-sonnet-latest: your-anthropic-model-name
+  anthropic: {}
 
 compat:
   openai:

@@ -87,18 +87,62 @@ export OPENAI_API_KEY=local-dev-token
 - `OPENAI_API_KEY` / Codex 请求头：访问本地代理，对应 `local_auth.api_keys`。
 - `upstreams.openai.api_key`：本地代理访问第三方上游。为空时才透传客户端凭据。
 
-### 模型映射
+### 推荐的 `config.yaml` 骨架
 
-先用 identity 映射验证链路：
+先用 identity 映射验证 Codex 链路，确认 `/v1/responses`、`xhigh`、流式和工具调用都通了，再把右侧替换成任意兼容 `/v1/chat/completions` 的真实模型名。
 
 ```yaml
+listen_host: 127.0.0.1
+listen_port: 4000
+timeout_seconds: 600
+max_request_body_bytes: 33554432
+allow_insecure_upstream_tls: false
+
+http_client:
+  connect_timeout_seconds: 10
+  read_timeout_seconds: null
+  write_timeout_seconds: 60
+  pool_timeout_seconds: 10
+  max_connections: 100
+  max_keepalive_connections: 20
+  keepalive_expiry_seconds: 30
+
+upstreams:
+  openai:
+    base_url: https://third-party.example.com/openai/v1
+    api_key: ""
+  anthropic:
+    base_url: https://third-party.example.com/anthropic/v1
+    api_key: ""
+
+local_auth:
+  enabled: true
+  api_keys:
+    - local-dev-token
+  accept_bearer: true
+  accept_x_api_key: true
+
 model_map:
   openai:
     gpt-5.5: gpt-5.5
     gpt-5.4: gpt-5.4
+  anthropic: {}
+
+compat:
+  openai:
+    responses_to_chat:
+      enabled: true
+      chat_completions_path: chat/completions
+      reasoning_effort_map:
+        xhigh: xhigh
+        high: high
+      retry_without_unsupported_optional_fields: true
+      send_stream_options: false
+      pass_store: false
+      pass_prompt_cache_key: false
 ```
 
-上游模型不需要是 GPT，例如：
+你后面上线时，可以把右侧映射替换成任何兼容 `/v1/chat/completions` 的模型，例如：
 
 ```yaml
 model_map:
