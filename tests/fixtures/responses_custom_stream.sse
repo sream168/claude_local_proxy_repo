@@ -1,0 +1,12 @@
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_fixed_1","object":"response","created_at":3,"status":"in_progress","background":false,"error":null,"incomplete_details":null,"instructions":null,"max_output_tokens":null,"model":"gpt-5.5","output":[],"parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"store":false,"temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null,"metadata":{}}}
+
+data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"ctc_fixed_1","type":"custom_tool_call","status":"in_progress","call_id":"call_custom","name":"apply_patch","input":""}}
+
+data: {"type":"response.custom_tool_call_input.delta","sequence_number":2,"item_id":"ctc_fixed_1","output_index":0,"delta":"patch"}
+
+data: {"type":"response.custom_tool_call_input.done","sequence_number":3,"item_id":"ctc_fixed_1","output_index":0,"input":"patch"}
+
+data: {"type":"response.output_item.done","sequence_number":4,"output_index":0,"item":{"id":"ctc_fixed_1","type":"custom_tool_call","status":"completed","call_id":"call_custom","name":"apply_patch","input":"patch"}}
+
+data: {"type":"response.completed","sequence_number":5,"response":{"id":"resp_fixed_1","object":"response","created_at":3,"status":"completed","background":false,"error":null,"incomplete_details":null,"instructions":null,"max_output_tokens":null,"model":"gpt-5.5","output":[{"id":"ctc_fixed_1","type":"custom_tool_call","status":"completed","call_id":"call_custom","name":"apply_patch","input":"patch"}],"parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"store":false,"temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0},"metadata":{}}}
+

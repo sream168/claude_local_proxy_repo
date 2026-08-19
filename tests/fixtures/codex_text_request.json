@@ -1,0 +1,25 @@
+{
+  "model": "gpt-5.5",
+  "instructions": "You are a coding assistant.",
+  "input": [
+    {
+      "type": "message",
+      "role": "developer",
+      "content": [{"type": "input_text", "text": "Follow repository rules."}]
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [{"type": "input_text", "text": "Inspect the project."}]
+    }
+  ],
+  "reasoning": {"effort": "xhigh"},
+  "text": {"verbosity": "low", "format": {"type": "text"}},
+  "max_output_tokens": 4096,
+  "parallel_tool_calls": true,
+  "store": false,
+  "stream": true,
+  "include": ["reasoning.encrypted_content"],
+  "prompt_cache_key": "sanitized-cache-key",
+  "client_metadata": {"client": "codex-cli", "version": "0.144.6"}
+}

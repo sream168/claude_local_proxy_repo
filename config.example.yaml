@@ -1,32 +1,42 @@
+# 本地监听；生产环境建议保持 loopback，并通过受控网关暴露服务。
 listen_host: 127.0.0.1
 listen_port: 4000
+
+# 兼容旧配置的总读取超时。http_client.read_timeout_seconds=null 时沿用此值。
 timeout_seconds: 600
+max_request_body_bytes: 33554432
 
-# true: 本地代理 -> 上游三方 这段忽略 TLS 证书校验，适合临时排障。
-# false: 正常校验证书，适合长期使用。
-allow_insecure_upstream_tls: true
+# true 仅用于临时排障；长期运行应设为 false 并修复上游证书链。
+allow_insecure_upstream_tls: false
 
-# 出站代理：本地代理 -> 第三方上游 这一跳是否经由 http(s) 代理转发。
-# 适用场景：上游 API 在内网 / 需翻墙 / 走企业 egress 网关。
-# 仅支持 http、https 两种 scheme。
+http_client:
+  connect_timeout_seconds: 10
+  read_timeout_seconds: null
+  write_timeout_seconds: 60
+  pool_timeout_seconds: 10
+  max_connections: 100
+  max_keepalive_connections: 20
+  keepalive_expiry_seconds: 30
+
+# 本地代理 -> 第三方上游的可选 HTTP(S) 出站代理。
 outbound_proxy:
   enabled: false
-  url: ""                          # 全局默认，例如：http://127.0.0.1:7890
-  openai_url: ""                   # 分协议覆盖；留空则回退到 url
+  url: ""                         # 全局默认，例如 http://127.0.0.1:7890
+  openai_url: ""                  # 分协议覆盖；留空回退到 url
   anthropic_url: ""
-  trust_env: false                 # true 时读取 HTTP(S)_PROXY / NO_PROXY 环境变量
+  trust_env: false                # true 时读取 HTTP(S)_PROXY / NO_PROXY
 
 upstreams:
   openai:
+    # 可以是任意兼容 /v1/chat/completions 的上游，不要求是真正的 OpenAI 模型。
     base_url: https://third-party.example.com/openai/v1
-    # 留空: 透传客户端 Authorization / X-Api-Key
-    # 非空: 固定使用这里的 key
+    # 留空时透传客户端 Authorization / X-Api-Key；非空时固定使用此 key。
     api_key: ""
   anthropic:
     base_url: https://third-party.example.com/anthropic/v1
     api_key: ""
 
-# 本地代理自身的鉴权。建议开启，避免本机其他进程随意调用。
+# 本地代理自身鉴权；与上游 api_key 是两层独立凭据。
 local_auth:
   enabled: true
   api_keys:
@@ -34,10 +44,12 @@ local_auth:
   accept_bearer: true
   accept_x_api_key: true
 
-# 客户端模型名 -> 上游模型名
+# 客户端模型别名 -> 上游真实模型。identity 映射用于先验证 Codex 链路。
 model_map:
   openai:
-    gpt-4o-mini: your-openai-model-name
+    gpt-5.5: gpt-5.5
+    gpt-5.4: gpt-5.4
+    # gpt-5.5: vendor/non-gpt-coder-model
   anthropic:
     claude-sonnet-4-5: your-anthropic-model-name
     claude-3-7-sonnet-latest: your-anthropic-model-name
@@ -46,7 +58,25 @@ compat:
   openai:
     inject_empty_usage: true
     inject_empty_system_fingerprint: true
+    default_chat_completion_object: chat.completion
+    default_chunk_object: chat.completion.chunk
+    default_list_object: list
+    default_response_object: response
+    responses_to_chat:
+      enabled: true
+      chat_completions_path: chat/completions
+      reasoning_effort_map:
+        xhigh: xhigh
+        high: high
+        # 不接受 reasoning_effort 的上游可写成：xhigh: null
+      retry_without_unsupported_optional_fields: true
+      send_stream_options: false
+      pass_store: false
+      pass_prompt_cache_key: false
   anthropic:
+    default_message_type: message
+    default_role: assistant
+    default_stop_reason: end_turn
     inject_empty_usage: true
     inject_missing_content_as_text: true
     count_tokens_fallback: true

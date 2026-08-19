@@ -1,197 +1,201 @@
-# Claude / OpenAI Local Proxy
+# Claude / OpenAI / Codex Local Proxy
 
-一个面向 **Claude Code** 和 **OpenAI 兼容客户端** 的本地代理仓库。
+这是一个同时服务 Claude Code、Codex CLI 和普通 OpenAI 兼容客户端的本地异步代理。核心用途是让只提供 `/v1/chat/completions` 的第三方上游，也能作为 Codex CLI 的 Responses API provider 使用，同时保留原有 Anthropic Messages、batch、count_tokens 和原始流代理能力。
 
-它的目标是：
+生产逻辑集中在 `proxy.py`，不要求上游模型真的来自 OpenAI。Codex 看到的 `gpt-5.5`、`gpt-5.4` 可以通过 `model_map.openai` 映射到任何兼容 Chat Completions 的模型。
 
-- 把 Claude Code 指到 `localhost`
-- 再由本地代理转发到你的第三方上游
-- 兼容一部分“上游接口比较旧、字段不全”的情况
-- 临时接管 TLS/证书问题，避免 Claude Code 直接被上游证书拦住
-
-## 目录结构
+## 协议流
 
 ```text
-claude_local_proxy_repo/
-├─ proxy.py               # 主程序
-├─ config.yaml            # 默认可运行配置
-├─ config.example.yaml    # 配置模板
-├─ requirements.txt       # Python 依赖
-├─ run.ps1                # Windows PowerShell 一键启动
-├─ run.bat                # Windows CMD 一键启动
-├─ .gitignore
-└─ README.md
+Codex CLI
+  POST /openai/v1/responses (Responses JSON / typed SSE)
+          │
+          ▼
+proxy.py：鉴权、限流、模型/effort/工具转换、错误归一化
+          │
+          ▼
+第三方上游
+  POST /v1/chat/completions (Chat Completions JSON / SSE)
+
+返回方向：Chat completion / chunks → Responses object / typed events → Codex CLI
+
+Claude Code → /v1/messages → proxy.py → Anthropic /v1/messages → 原格式返回
 ```
 
-## 功能清单
+## 主要能力
 
-- 同时代理 **OpenAI 兼容接口** 和 **Anthropic 兼容接口**
-- 支持本地 API key 鉴权
-- 支持上游 API key 固定配置；留空则透传客户端的 `Authorization` / `X-Api-Key`
-- 支持模型名称映射
-- 流式响应直接透传
-- 对较老的上游接口做了基础兼容：
-  - OpenAI `chat.completion` 自动补 `usage`、`system_fingerprint`、`message.refusal` 等缺失字段
-  - Anthropic `messages` 自动补 `type`、`role`、`content`、`usage`、`stop_reason`
-  - Anthropic `/v1/messages/count_tokens` 如果上游不支持，可本地估算一个保底值
+- `/v1/responses`、`/openai/responses`、`/openai/v1/responses` 转换到上游 `/v1/chat/completions`。
+- 非流式 Responses object 和流式 typed SSE 双向适配。
+- Responses function、custom tool、client tool-search 的定义、调用和历史输出转换。
+- `xhigh`、`high` 等 reasoning effort 的映射或删除。
+- 六个可选 Chat 字段的精确、单次兼容重试。
+- `/v1/chat/completions` 三种入口原始 SSE 直通。
+- Anthropic Messages、message batches、batch results、files content、count_tokens 和 SSE 保持可用。
+- 本地鉴权、模型映射、请求体上限、连接池、拆分超时、TLS/出站代理配置。
+- 有界上游错误读取、请求级敏感信息脱敏、安全健康页和结构化日志。
 
-## 路由说明
+## 安装与启动
 
-### 本地 OpenAI 入口
-
-- `http://127.0.0.1:4000/openai/...`
-
-会转发到：
-
-- `https://third-party.example.com/openai/v1/...`
-
-### 本地 Anthropic 入口
-
-- `http://127.0.0.1:4000/anthropic/...`
-
-会转发到：
-
-- `https://third-party.example.com/anthropic/v1/...`
-
-### 给 Claude Code 用的 Anthropic 统一入口
-
-Claude Code 推荐通过 Anthropic Messages 格式接网关，因此仓库还额外提供：
-
-- `http://127.0.0.1:4000/v1/messages`
-- `http://127.0.0.1:4000/v1/messages/count_tokens`
-
-这两个入口会直接映射到 Anthropic 上游。
-
-## 快速开始（Windows）
-
-### 方式 A：PowerShell 一键运行
-
-在仓库根目录执行：
+Windows 可以直接运行：
 
 ```powershell
 .\run.ps1
 ```
 
-首次运行会：
-
-- 创建 `.venv`
-- 安装依赖
-- 如果你删掉了 `config.yaml`，会自动从 `config.example.yaml` 复制一份
-- 启动代理服务
-
-### 方式 B：CMD 一键运行
+或：
 
 ```bat
 run.bat
 ```
 
-## 手动启动（通用）
+通用方式：
 
 ```bash
 python -m venv .venv
-# Linux/macOS
-source .venv/bin/activate
-# Windows PowerShell
-# .\.venv\Scripts\Activate.ps1
-
+source .venv/bin/activate          # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+cp config.example.yaml config.yaml # 已有本地配置时不要覆盖
 python proxy.py
 ```
 
-## 配置说明
+默认从同目录 `config.yaml` 读取配置；可通过 `PROXY_CONFIG=/path/to/config.yaml` 指定其他文件。
 
-默认配置文件：`config.yaml`
+## Codex CLI 配置
 
-### 1. 监听地址
+推荐把 provider base URL 明确写到 `/openai/v1`，避免根 `/v1/models` 的 Anthropic/OpenAI 路由歧义：
 
-```yaml
-listen_host: 127.0.0.1
-listen_port: 4000
+```toml
+model = "gpt-5.5"
+model_provider = "local-chat-proxy"
+model_reasoning_effort = "xhigh"
+
+[model_providers.local-chat-proxy]
+name = "Local Chat Completions Proxy"
+base_url = "http://127.0.0.1:4000/openai/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
 ```
 
-建议保留 `127.0.0.1`，不要直接监听 `0.0.0.0`，除非你明确知道风险。
+把 `OPENAI_API_KEY` 设置为本地代理 key，而不是第三方上游 key：
 
-### 2. 上游证书问题
-
-```yaml
-allow_insecure_upstream_tls: true
+```bash
+export OPENAI_API_KEY=local-dev-token
 ```
 
-- `true`：本地代理 -> 三方上游 这一段忽略证书校验，适合临时排障
-- `false`：正常校验证书，适合长期使用
+两层凭据互相独立：
 
-如果你的主要问题就是“Claude Code 升级后直接报证书错误”，通常先用 `true` 把链路跑通最省事。
+- `OPENAI_API_KEY` / Codex 请求头：访问本地代理，对应 `local_auth.api_keys`。
+- `upstreams.openai.api_key`：本地代理访问第三方上游。为空时才透传客户端凭据。
 
-### 3. 上游地址和 API key
+### 模型映射
 
-```yaml
-upstreams:
-  openai:
-    base_url: https://third-party.example.com/openai/v1
-    api_key: ""
-  anthropic:
-    base_url: https://third-party.example.com/anthropic/v1
-    api_key: ""
-```
-
-规则：
-
-- `api_key` 留空：透传客户端自己的 key
-- `api_key` 非空：始终使用这里配置的 key
-
-### 3.1 出站代理（本地代理 -> 上游这一跳）
-
-当上游 API 位于内网、需要翻墙、或走企业 egress 网关时，可让本地代理在转发给上游时再经过一层 http(s) 代理：
-
-```yaml
-outbound_proxy:
-  enabled: true
-  url: "http://127.0.0.1:7890"     # 全局默认
-  openai_url: ""                    # 分协议覆盖；留空则回退到 url
-  anthropic_url: ""
-  trust_env: false                  # true 时读取 HTTP(S)_PROXY / NO_PROXY 环境变量
-```
-
-要点：
-
-- 仅支持 `http://` 与 `https://` 两种 scheme（不支持 socks5）。
-- `openai_url` / `anthropic_url` 可以让两条链路各自走不同出站代理。
-- 默认 `trust_env: false`，避免系统 `HTTP_PROXY` 意外拦走本机访问上游的流量；如果你就是希望沿用系统代理设置，把它置为 `true`。
-- 关闭时（`enabled: false` 或 `url` 为空）行为与旧版本一致：本地代理直连上游。
-- 运行后可通过 `/healthz` 的 `outbound_proxy` 字段确认生效情况。
-
-### 4. 本地代理鉴权
-
-```yaml
-local_auth:
-  enabled: true
-  api_keys:
-    - local-dev-token
-  accept_bearer: true
-  accept_x_api_key: true
-```
-
-这层鉴权是给 **localhost 代理** 自己用的，不是给上游的。
-
-建议保持开启。
-
-### 5. 模型映射
+先用 identity 映射验证链路：
 
 ```yaml
 model_map:
   openai:
-    gpt-4o-mini: upstream-gpt-model
-  anthropic:
-    claude-sonnet-4-5: upstream-claude-model
+    gpt-5.5: gpt-5.5
+    gpt-5.4: gpt-5.4
 ```
 
-左边是客户端传入的模型名，右边是上游真实模型名。
+上游模型不需要是 GPT，例如：
 
-## Claude Code 对接
+```yaml
+model_map:
+  openai:
+    gpt-5.5: vendor/code-pro-model
+    gpt-5.4: vendor/code-fast-model
+```
 
-Claude Code 走 Anthropic Messages 网关时，核心是把 `ANTHROPIC_BASE_URL` 指到本地代理。
+Responses 返回给 Codex 的 `model` 仍使用客户端别名，上游只看到映射后的名称。
 
-`%USERPROFILE%\.claude\settings.json` 示例：
+### curl 验证
+
+非流式：
+
+```bash
+curl -sS http://127.0.0.1:4000/openai/v1/responses \
+  -H 'Authorization: Bearer local-dev-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-5.5","input":"Return exactly OK","stream":false}'
+```
+
+流式：
+
+```bash
+curl -N http://127.0.0.1:4000/openai/v1/responses \
+  -H 'Authorization: Bearer local-dev-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-5.5","input":"Return exactly OK","stream":true,"reasoning":{"effort":"xhigh"}}'
+```
+
+正常流会依次出现 `response.created`、输出 delta/done、`response.output_item.done` 和 `response.completed`（或 `response.incomplete`）。
+
+## Responses → Chat 兼容设置
+
+```yaml
+compat:
+  openai:
+    responses_to_chat:
+      enabled: true
+      chat_completions_path: chat/completions
+      reasoning_effort_map:
+        xhigh: xhigh
+        high: high
+      retry_without_unsupported_optional_fields: true
+      send_stream_options: false
+      pass_store: false
+      pass_prompt_cache_key: false
+```
+
+规则：
+
+- `reasoning_effort_map` 可以映射到另一个 effort；值为 `null` 时不向上游发送该字段，例如 `xhigh: null`。
+- `verbosity`、`reasoning_effort`、`parallel_tool_calls`、`stream_options`、`store`、`prompt_cache_key` 只有在上游 400/422 精确指出不支持对应字段时，才删除该字段重试一次。
+- 401/403/429/5xx、超时、流中断、模糊错误文字不会自动重试，避免重复生成和计费。
+- `send_stream_options=true` 会为流请求发送 `{include_usage:true}`；默认关闭以兼容旧上游。
+- `pass_store` 和 `pass_prompt_cache_key` 默认关闭；开启后才透传相应请求字段。
+- `enabled=false` 表示不做 Responses↔Chat 转换，而把 `/responses` 直接代理到 OpenAI 上游的 `/v1/responses`。
+
+## 工具兼容范围
+
+已支持：
+
+- function tools 和 `tool_choice`。
+- Codex custom tools；在 Chat 上游使用 `{input:string}` wrapper，响应时还原原始 input。
+- client tool-search；通过保留函数名桥接，并还原为 `tool_search_call` / `tool_search_output`。
+- 并行、交错工具调用和文本+工具混合输出。
+
+明确限制：
+
+- hosted tools 在 `tool_choice=auto` 时按 best effort 删除；若被强制选择，或 `required` 删除后没有可执行工具，则返回 400。
+- `previous_response_id`、`conversation` 等服务端有状态续写无法用无状态 Chat 上游表示，会返回 400。
+- file-ID-only 图片无法转换；带 URL/data URL 的 `input_image` 可以转换。
+- `background=true` 不支持。
+- Responses WebSocket、compact、cancel、input_items 等子操作不代理，返回 501/405，而不是伪造结果。
+- 上游若不给 usage，最终 Responses usage 使用零值兼容结构。
+
+## 路由
+
+| 本地入口 | 上游协议 | 说明 |
+|---|---|---|
+| `/openai/v1/responses` | OpenAI | Codex 推荐；默认转换到 Chat Completions |
+| `/v1/responses` | OpenAI | 兼容入口 |
+| `/openai/v1/chat/completions` | OpenAI | JSON/SSE 原始 Chat 代理 |
+| `/v1/chat/completions` | OpenAI | 明确的根 Chat 入口 |
+| `/openai/v1/models` | OpenAI | OpenAI/Codex 模型发现 |
+| `/v1/messages` | Anthropic | Claude Code 推荐 |
+| `/anthropic/messages` | Anthropic | 显式 Anthropic 前缀 |
+| `/v1/messages/batches` | Anthropic | message batches |
+| `/v1/messages/count_tokens` | Anthropic | 严格条件下本地估算 fallback |
+
+普通根 `/v1/models` 保持 Anthropic 行为；只有带 `client_version`、`originator: codex_exec` 或 Codex User-Agent 时才按 OpenAI 请求处理。Codex 标记请求若上游返回标准 OpenAI `{object:"list",data:[...]}`，代理会故意返回最小、已验证的 `{"models":[]}`；显式配置的 Codex model 仍可使用，但不会把未验证的 OpenAI list item 冒充 Codex 元数据。上游已经返回顶层 `models` 数组时则保留。
+
+所有 base URL 与路径会规范拼接：base 已以 `/v1` 结束时不会产生 `/v1/v1/...`。
+
+## Claude Code 配置
+
+Claude Code 继续使用 Anthropic Messages：
 
 ```json
 {
@@ -204,165 +208,95 @@ Claude Code 走 Anthropic Messages 网关时，核心是把 `ANTHROPIC_BASE_URL`
 }
 ```
 
-说明：
+- `/v1/messages` 和 `/anthropic/messages` 都会进入 Anthropic 上游的单一 `/v1/messages`。
+- batch 子请求中的 model 同样会映射。
+- batch results、文件内容和 Messages SSE 使用背压式原始流，不缓存完整响应。
+- `count_tokens_fallback=true` 只对 404/405/501、连接失败和连接超时做本地估算；认证、限流、服务端错误和读取超时不会被估算值掩盖。
 
-- `ANTHROPIC_BASE_URL`：把 Claude Code 指向本地代理
-- `ANTHROPIC_AUTH_TOKEN`：作为本地代理的 Bearer token
-- `NO_PROXY`：避免本机代理流量再被系统代理转走
-- `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`：当上游 Anthropic 接口较旧时更稳
+## 生产配置建议
 
-## OpenAI 客户端对接
+建议从 `config.example.yaml` 复制，并重点检查：
 
-如果你还有别的 OpenAI SDK / 工具，也可以接入本代理：
+- 保持 `listen_host: 127.0.0.1`；若需要远程访问，放在带 TLS/访问控制的反向代理后。
+- 保持 `local_auth.enabled: true`，使用随机、足够长的 key。
+- 长期运行设置 `allow_insecure_upstream_tls: false`。设为 true 时启动会输出 `tls_verification_disabled` 告警。
+- `max_request_body_bytes` 同时约束 Content-Length 和实际分块读取，默认 32 MiB。
+- `http_client` 分别控制 connect/read/write/pool timeout 和连接池；`read_timeout_seconds: null` 会沿用 `timeout_seconds`。
+- 非 2xx Chat 错误正文最多读取 64 KiB+1 字节；日志和错误会脱敏凭据、URL 私密部分与请求内容。
+- hop-by-hop headers、动态 `Connection` headers、无效 Content-Length 都会被拒绝或过滤。
+- 流式响应遵循背压；正常结束、异常和客户端取消都幂等关闭上游连接。
 
-- Base URL: `http://127.0.0.1:4000/openai`
-- API key: `local-dev-token`
+示例资源设置：
 
-## 健康检查
-
-启动后访问：
-
-```text
-http://127.0.0.1:4000/healthz
+```yaml
+max_request_body_bytes: 33554432
+http_client:
+  connect_timeout_seconds: 10
+  read_timeout_seconds: null
+  write_timeout_seconds: 60
+  pool_timeout_seconds: 10
+  max_connections: 100
+  max_keepalive_connections: 20
+  keepalive_expiry_seconds: 30
 ```
 
-正常会返回类似：
+### 出站代理
+
+```yaml
+outbound_proxy:
+  enabled: true
+  url: http://127.0.0.1:7890
+  openai_url: ""
+  anthropic_url: ""
+  trust_env: false
+```
+
+只支持 HTTP/HTTPS proxy scheme。`openai_url`、`anthropic_url` 可分协议覆盖；为空时回退到全局 `url`。
+
+## 健康检查和日志
+
+`GET /healthz` 不返回上游/代理 URL、监听地址或任何凭据。示例：
 
 ```json
 {
   "ok": true,
-  "listen": "127.0.0.1:4000",
-  "openai_base": "https://third-party.example.com/openai/v1",
-  "anthropic_base": "https://third-party.example.com/anthropic/v1",
-  "verify_upstream_tls": false
-}
-```
-
-## 常见排查
-
-### 1. Claude Code 还是报连接失败
-
-先看代理是否启动：
-
-- `http://127.0.0.1:4000/healthz`
-
-再检查：
-
-- `settings.json` 是否真的保存到了 `%USERPROFILE%\.claude\settings.json`
-- `ANTHROPIC_BASE_URL` 是否写成了 `http://127.0.0.1:4000`
-- `ANTHROPIC_AUTH_TOKEN` 是否和 `config.yaml` 的 `local_auth.api_keys` 对应
-
-### 2. 上游还是报证书错误
-
-把：
-
-```yaml
-allow_insecure_upstream_tls: true
-```
-
-确认打开。
-
-这会让 **代理到上游** 这一跳临时忽略证书校验。
-
-### 3. Claude Code 请求到了代理，但上游 404 或字段不兼容
-
-优先检查：
-
-- `model_map` 是否需要映射
-- 上游是否真的支持 `v1/messages`
-- 上游是否支持 `stream`
-- 是否需要把 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` 设成 `1`
-
-## 方案二：Claude Code 回退版本（备选）
-
-如果你当前是通过下面这条命令安装的：
-
-```bash
-npm install -g @anthropic-ai/claude-code
-```
-
-可以把“回退旧版 + 冻结自动更新”作为备选方案。
-
-### 先冻结自动更新
-
-在 `%USERPROFILE%\.claude\settings.json` 里加：
-
-```json
-{
-  "env": {
-    "DISABLE_AUTOUPDATER": "1"
+  "adapter_enabled": true,
+  "verify_upstream_tls": true,
+  "outbound_proxy": {
+    "enabled": false,
+    "openai_enabled": false,
+    "anthropic_enabled": false,
+    "trust_env": false
+  },
+  "limits": {
+    "max_request_body_bytes": 33554432,
+    "connect_timeout_seconds": 10,
+    "read_timeout_seconds": 600.0,
+    "write_timeout_seconds": 60,
+    "pool_timeout_seconds": 10,
+    "max_connections": 100,
+    "max_keepalive_connections": 20,
+    "keepalive_expiry_seconds": 30
   }
 }
 ```
 
-### 查看当前版本
+请求日志包含安全 `request_id`、method、local route、protocol、status、outcome、exception category 和 `elapsed_ms`，不记录 body、Authorization、X-Api-Key 或完整 URL。流式日志只在流真实完成、失败或取消后输出。
 
-```bash
-claude --version
-```
+## 常见问题
 
-### npm 方式回退
+### Codex 请求到了代理但上游 404
 
-先查看可安装版本：
+检查 `upstreams.openai.base_url` 与 `chat_completions_path`。推荐 base 以 `/v1` 结束，path 使用相对值 `chat/completions`。代理会自动避免重复 `/v1`。
 
-```bash
-npm view @anthropic-ai/claude-code versions --json
-```
+### 上游不接受 xhigh 或 verbosity
 
-再安装目标版本：
+先在 `reasoning_effort_map` 映射或删除 effort。保持精确兼容重试开启可处理明确的 400/422 unsupported-parameter 错误，但不会对任意错误盲目重试。
 
-```bash
-npm install -g @anthropic-ai/claude-code@2.1.112
-```
+### Claude Code count_tokens 返回错误
 
-安装后再次确认：
+401/403/429/5xx 和 ReadTimeout 现在会保留，不再用估算值掩盖。确认本地 key、Anthropic 上游 key、网络和限流状态。
 
-```bash
-claude --version
-```
+### 证书问题
 
-### 官方原生安装器回退
-
-如果 npm 回退不理想，可以改用官方安装器直接安装指定版本或 stable 版本。
-
-Windows PowerShell：
-
-安装 stable：
-
-```powershell
-& ([scriptblock]::Create((irm https://claude.ai/install.ps1))) stable
-```
-
-安装指定版本：
-
-```powershell
-& ([scriptblock]::Create((irm https://claude.ai/install.ps1))) 2.1.89
-```
-
-> 更稳妥的实际策略：
->
-> 1. 先用本地代理恢复可用
-> 2. 再禁用自动更新
-> 3. 如仍需验证旧行为，再回退 Claude Code 版本
-
-## 推荐使用顺序
-
-### 最稳妥
-
-1. 先运行本地代理
-2. 把 Claude Code 指向 `http://127.0.0.1:4000`
-3. 用 `allow_insecure_upstream_tls: true` 先恢复可用
-4. 跑通后再考虑是否修复上游证书链
-
-### 备选
-
-1. 冻结 Claude Code 自动更新
-2. 回退到你此前确认稳定的版本
-3. 保留本地代理，以后升级时依旧能挡住上游兼容问题
-
-## 安全提醒
-
-- `allow_insecure_upstream_tls: true` 只建议用于排障或内网受控环境
-- 本地代理建议只监听 `127.0.0.1`
-- `local_auth.enabled` 建议保持 `true`
-- 如果要长期使用，最好还是补齐上游证书链，而不是一直忽略证书校验
+只在排障期间临时设置 `allow_insecure_upstream_tls: true`。链路跑通后恢复 false 并修复上游证书链。
