@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+import yaml
 from fastapi import HTTPException
 from starlette.requests import Request
 
@@ -366,6 +367,28 @@ class ConfigTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "local_auth.api_keys"):
             ProxyConfig(data=data)
+
+
+class ConfigFileTests(unittest.TestCase):
+    def test_example_config_validates_and_has_codex_adapter_defaults(self) -> None:
+        path = Path(__file__).parents[1] / "config.example.yaml"
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        cfg = ProxyConfig.load(path)
+        self.assertTrue(cfg.responses_to_chat["enabled"])
+        self.assertEqual(raw["model_map"]["openai"]["gpt-5.5"], "gpt-5.5")
+        self.assertEqual(raw["model_map"]["openai"]["gpt-5.4"], "gpt-5.4")
+        self.assertTrue(raw["compat"]["openai"]["responses_to_chat"]["enabled"])
+        self.assertEqual(cfg.max_request_body_bytes, 32 * 1024 * 1024)
+        self.assertEqual(cfg.data["http_client"]["max_connections"], 100)
+
+    def test_local_config_keeps_both_codex_aliases_when_present(self) -> None:
+        path = Path(__file__).parents[1] / "config.yaml"
+        if not path.exists():
+            self.skipTest("ignored local config.yaml is not present in this worktree")
+        cfg = ProxyConfig.load(path)
+        self.assertIn("gpt-5.5", cfg.data["model_map"]["openai"])
+        self.assertIn("gpt-5.4", cfg.data["model_map"]["openai"])
+        self.assertTrue(cfg.responses_to_chat["enabled"])
 
 
 class SecurityTests(unittest.IsolatedAsyncioTestCase):
