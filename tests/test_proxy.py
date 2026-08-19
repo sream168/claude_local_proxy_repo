@@ -77,23 +77,37 @@ class GatedAsyncByteStream(httpx.AsyncByteStream):
 
 
 class DirectASGIExchange:
-    def __init__(self, path: str, body: dict[str, Any]) -> None:
-        raw_body = json.dumps(body, separators=(",", ":")).encode()
+    def __init__(
+        self,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        method: str = "POST",
+    ) -> None:
+        raw_body = (
+            json.dumps(body, separators=(",", ":")).encode()
+            if body is not None
+            else b""
+        )
+        headers = [(b"host", b"proxy.test")]
+        if body is not None:
+            headers.extend(
+                [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(raw_body)).encode()),
+                ]
+            )
         self.scope = {
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.3"},
             "http_version": "1.1",
-            "method": "POST",
+            "method": method,
             "scheme": "http",
             "path": path,
             "raw_path": path.encode(),
             "query_string": b"",
             "root_path": "",
-            "headers": [
-                (b"host", b"proxy.test"),
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(raw_body)).encode()),
-            ],
+            "headers": headers,
             "client": ("127.0.0.1", 12345),
             "server": ("proxy.test", 80),
         }
@@ -2607,3 +2621,272 @@ class RouteNormalizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("usage", anthropic_response.json())
         self.assertNotIn("content", anthropic_response.json())
         await anthropic_pool.aclose()
+
+
+class AnthropicRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def request(
+        self,
+        cfg: ProxyConfig,
+        pool: RecordingPool,
+        method: str,
+        path: str,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        app = build_app(cfg, pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            return await client.request(method, path, **kwargs)
+
+    def config(self, **overrides: Any) -> ProxyConfig:
+        return test_config(
+            upstreams={"anthropic": {"base_url": "https://anthropic.test/v1"}},
+            model_map={"anthropic": {"claude-client": "claude-upstream"}},
+            **overrides,
+        )
+
+    async def test_messages_entries_map_request_and_normalize_response(self) -> None:
+        for path in ("/v1/messages", "/anthropic/messages"):
+            with self.subTest(path=path):
+                pool = RecordingPool(
+                    lambda request: httpx.Response(
+                        200,
+                        json={"content": "hello"},
+                        request=request,
+                    )
+                )
+                response = await self.request(
+                    self.config(),
+                    pool,
+                    "POST",
+                    path,
+                    json={
+                        "model": "claude-client",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                upstream_body = json.loads(pool.requests[0].content)
+                self.assertEqual(pool.requests[0].url.path, "/v1/messages")
+                self.assertEqual(upstream_body["model"], "claude-upstream")
+                payload = response.json()
+                self.assertEqual(payload["type"], "message")
+                self.assertEqual(payload["role"], "assistant")
+                self.assertEqual(payload["content"], [{"type": "text", "text": "hello"}])
+                await pool.aclose()
+
+    async def test_batch_nested_models_are_mapped(self) -> None:
+        pool = RecordingPool(
+            lambda request: httpx.Response(200, json={"id": "batch_1"}, request=request)
+        )
+        response = await self.request(
+            self.config(),
+            pool,
+            "POST",
+            "/v1/messages/batches",
+            json={
+                "requests": [{
+                    "custom_id": "one",
+                    "params": {"model": "claude-client", "messages": []},
+                }]
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(pool.requests[0].url.path, "/v1/messages/batches")
+        self.assertEqual(
+            json.loads(pool.requests[0].content)["requests"][0]["params"]["model"],
+            "claude-upstream",
+        )
+        await pool.aclose()
+
+    async def test_batch_results_and_message_sse_remain_raw_and_close_once(self) -> None:
+        cases = [
+            (
+                "/anthropic/messages/batches/batch_1/results",
+                "GET",
+                None,
+                b'{"custom_id":"one","result":{"type":"succeeded"}}\n',
+                "application/x-ndjson",
+            ),
+            (
+                "/v1/messages",
+                "POST",
+                {"model": "claude-client", "messages": [], "stream": True},
+                b"event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                "text/event-stream",
+            ),
+        ]
+        for path, method, body, raw, media_type in cases:
+            with self.subTest(path=path):
+                first_end = max(1, len(raw) // 2)
+                stream = GatedAsyncByteStream(
+                    [raw[:first_end], raw[first_end:]],
+                    gate_after_first=True,
+                )
+                pool = RecordingPool(
+                    lambda request, mt=media_type: httpx.Response(
+                        200,
+                        headers={
+                            "content-type": mt,
+                            "x-upstream-request-id": "anthropic-req",
+                        },
+                        stream=stream,
+                        request=request,
+                    )
+                )
+                app = build_app(self.config(), pool=pool)
+                exchange = DirectASGIExchange(path, body, method=method)
+                task = asyncio.create_task(app(exchange.scope, exchange.receive, exchange.send))
+                await asyncio.wait_for(exchange.first_body.wait(), timeout=2)
+                await asyncio.wait_for(stream.blocked.wait(), timeout=2)
+                self.assertEqual(stream.close_calls, 0)
+                stream.gate.set()
+                await asyncio.wait_for(task, timeout=2)
+                self.assertEqual(exchange.response_body, raw)
+                self.assertTrue(
+                    exchange.response_headers[b"content-type"].startswith(media_type.encode())
+                )
+                self.assertEqual(
+                    exchange.response_headers[b"x-upstream-request-id"],
+                    b"anthropic-req",
+                )
+                self.assertEqual(stream.close_calls, 1)
+                await pool.aclose()
+
+    async def test_anthropic_stream_cancellation_closes_upstream(self) -> None:
+        stream = GatedAsyncByteStream(
+            [b"event: ping\ndata: {}\n\n", b"event: message_stop\ndata: {}\n\n"],
+            gate_after_first=True,
+        )
+        pool = RecordingPool(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=stream,
+                request=request,
+            )
+        )
+        app = build_app(self.config(), pool=pool)
+        exchange = DirectASGIExchange(
+            "/v1/messages",
+            {"model": "claude-client", "messages": [], "stream": True},
+        )
+        task = asyncio.create_task(app(exchange.scope, exchange.receive, exchange.send))
+        await asyncio.wait_for(exchange.first_body.wait(), timeout=2)
+        await asyncio.wait_for(stream.blocked.wait(), timeout=2)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        self.assertEqual(stream.close_calls, 1)
+        await pool.aclose()
+
+    async def test_count_tokens_fallback_is_limited_to_unsupported_or_connect_failures(self) -> None:
+        for status_code in (404, 405, 501):
+            with self.subTest(status_code=status_code):
+                pool = RecordingPool(
+                    lambda request, status=status_code: httpx.Response(
+                        status,
+                        json={"error": {"message": "unsupported"}},
+                        request=request,
+                    )
+                )
+                response = await self.request(
+                    self.config(),
+                    pool,
+                    "POST",
+                    "/v1/messages/count_tokens",
+                    json={"model": "claude-client", "messages": []},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("input_tokens", response.json())
+                await pool.aclose()
+
+        for exception_type in (httpx.ConnectError, httpx.ConnectTimeout):
+            with self.subTest(exception_type=exception_type):
+                pool = RecordingPool(
+                    lambda request, exc=exception_type: (_ for _ in ()).throw(
+                        exc("cannot connect", request=request)
+                    )
+                )
+                response = await self.request(
+                    self.config(),
+                    pool,
+                    "POST",
+                    "/v1/messages/count_tokens",
+                    json={"model": "claude-client", "messages": []},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("input_tokens", response.json())
+                await pool.aclose()
+
+    async def test_count_tokens_preserves_auth_rate_server_and_read_timeout_errors(self) -> None:
+        for status_code in (401, 403, 429, 500, 503):
+            with self.subTest(status_code=status_code):
+                upstream_error = {"error": {"message": f"status {status_code}"}}
+                pool = RecordingPool(
+                    lambda request, status=status_code: httpx.Response(
+                        status,
+                        json=upstream_error,
+                        request=request,
+                    )
+                )
+                response = await self.request(
+                    self.config(),
+                    pool,
+                    "POST",
+                    "/v1/messages/count_tokens",
+                    json={"model": "claude-client", "messages": []},
+                )
+                self.assertEqual(response.status_code, status_code)
+                self.assertEqual(response.json(), upstream_error)
+                await pool.aclose()
+
+        pool = RecordingPool(
+            lambda request: (_ for _ in ()).throw(
+                httpx.ReadTimeout("read timed out", request=request)
+            )
+        )
+        response = await self.request(
+            self.config(),
+            pool,
+            "POST",
+            "/v1/messages/count_tokens",
+            json={"model": "claude-client", "messages": []},
+        )
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn("input_tokens", response.json())
+        await pool.aclose()
+
+    async def test_disabled_count_tokens_fallback_preserves_unsupported_and_connect_errors(self) -> None:
+        cfg = self.config(compat={"anthropic": {"count_tokens_fallback": False}})
+        status_pool = RecordingPool(
+            lambda request: httpx.Response(
+                404,
+                json={"error": {"message": "missing"}},
+                request=request,
+            )
+        )
+        response = await self.request(
+            cfg,
+            status_pool,
+            "POST",
+            "/v1/messages/count_tokens",
+            json={"model": "claude-client", "messages": []},
+        )
+        self.assertEqual(response.status_code, 404)
+        await status_pool.aclose()
+
+        connect_pool = RecordingPool(
+            lambda request: (_ for _ in ()).throw(
+                httpx.ConnectError("cannot connect", request=request)
+            )
+        )
+        response = await self.request(
+            cfg,
+            connect_pool,
+            "POST",
+            "/v1/messages/count_tokens",
+            json={"model": "claude-client", "messages": []},
+        )
+        self.assertEqual(response.status_code, 502)
+        await connect_pool.aclose()

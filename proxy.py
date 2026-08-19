@@ -2376,10 +2376,10 @@ def should_stream_passthrough(protocol: str, method: str, path: str, body_json: 
         return True
     if protocol != "anthropic" or method.upper() != "GET":
         return False
-    p = path.rstrip("/")
-    if p.startswith("v1/messages/batches/") and p.endswith("/results"):
+    p = canonical_api_path(path).rstrip("/")
+    if p.startswith("messages/batches/") and p.endswith("/results"):
         return True
-    if p.startswith("v1/files/") and p.endswith("/content"):
+    if p.startswith("files/") and p.endswith("/content"):
         return True
     return False
 
@@ -2507,6 +2507,10 @@ async def handle_anthropic_count_tokens(
         request_kwargs["content"] = body_raw
 
     client = pool.get("anthropic")
+    fallback_enabled = cfg.data.get("compat", {}).get("anthropic", {}).get(
+        "count_tokens_fallback",
+        True,
+    )
     try:
         upstream_resp = await client.request(**request_kwargs)
         if upstream_resp.status_code < 400:
@@ -2520,12 +2524,14 @@ async def handle_anthropic_count_tokens(
                 media_type=upstream_resp.headers.get("content-type"),
                 headers=extract_response_headers(upstream_resp.headers),
             )
-        if cfg.data.get("compat", {}).get("anthropic", {}).get("count_tokens_fallback", True):
+        if fallback_enabled and upstream_resp.status_code in {404, 405, 501}:
             return JSONResponse({"input_tokens": estimate_anthropic_tokens(body_json or {})}, status_code=200)
         return build_upstream_error(upstream_resp)
-    except httpx.HTTPError as exc:
-        if cfg.data.get("compat", {}).get("anthropic", {}).get("count_tokens_fallback", True):
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        if fallback_enabled:
             return JSONResponse({"input_tokens": estimate_anthropic_tokens(body_json or {})}, status_code=200)
+        raise HTTPException(status_code=502, detail=f"anthropic count_tokens upstream failed: {exc}") from exc
+    except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"anthropic count_tokens upstream failed: {exc}") from exc
 
 
