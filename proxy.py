@@ -636,6 +636,263 @@ def apply_model_map(body: Any, model_map: dict[str, str]) -> Any:
     return body
 
 
+class AdapterError(ValueError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        param: Optional[str] = None,
+        status_code: int = 400,
+    ) -> None:
+        super().__init__(message)
+        self.param = param
+        self.status_code = status_code
+
+
+@dataclass
+class ResponsesRequestContext:
+    client_model: str
+    upstream_model: str
+    stream: bool
+    tool_kinds: dict[str, str] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+
+def convert_message_content(content: Any, *, role: str, param: str) -> Any:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise AdapterError("message content must be a string or array", param=param)
+
+    chat_parts: list[dict[str, Any]] = []
+    has_image = False
+    for index, part in enumerate(content):
+        part_param = f"{param}[{index}]"
+        if not isinstance(part, dict):
+            raise AdapterError("message content part must be an object", param=part_param)
+        part_type = part.get("type")
+        if part_type in {"input_text", "output_text"}:
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise AdapterError("text content must be a string", param=f"{part_param}.text")
+            chat_parts.append({"type": "text", "text": text})
+            continue
+        if part_type == "input_image":
+            if role != "user":
+                raise AdapterError("images are only supported in user messages", param=part_param)
+            image_url = part.get("image_url")
+            if not isinstance(image_url, str) or not image_url:
+                raise AdapterError(
+                    "file-ID-only images cannot be converted to Chat Completions",
+                    param=f"{part_param}.image_url",
+                )
+            image: dict[str, Any] = {"url": image_url}
+            detail = part.get("detail")
+            if detail is not None:
+                if not isinstance(detail, str):
+                    raise AdapterError("image detail must be a string", param=f"{part_param}.detail")
+                image["detail"] = detail
+            chat_parts.append({"type": "image_url", "image_url": image})
+            has_image = True
+            continue
+        raise AdapterError("unsupported message content type", param=f"{part_param}.type")
+
+    if not has_image:
+        return "".join(part["text"] for part in chat_parts)
+    return chat_parts
+
+
+def convert_response_input(input_value: Any) -> list[dict[str, Any]]:
+    if input_value is None:
+        return []
+    if isinstance(input_value, str):
+        return [{"role": "user", "content": input_value}]
+    if not isinstance(input_value, list):
+        raise AdapterError("input must be a string or array", param="input")
+
+    messages: list[dict[str, Any]] = []
+    for index, item in enumerate(input_value):
+        item_param = f"input[{index}]"
+        if not isinstance(item, dict):
+            raise AdapterError("input item must be an object", param=item_param)
+        item_type = item.get("type")
+        if item_type == "reasoning":
+            continue
+        if item_type != "message":
+            raise AdapterError("unsupported Responses input item", param=f"{item_param}.type")
+        role = item.get("role")
+        if role not in {"developer", "system", "user", "assistant"}:
+            raise AdapterError("unsupported message role", param=f"{item_param}.role")
+        chat_role = "system" if role == "developer" else role
+        messages.append(
+            {
+                "role": chat_role,
+                "content": convert_message_content(
+                    item.get("content"),
+                    role=chat_role,
+                    param=f"{item_param}.content",
+                ),
+            }
+        )
+    return messages
+
+
+def convert_text_format(value: Any) -> Optional[dict[str, Any]]:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise AdapterError("text.format must be an object", param="text.format")
+    format_type = value.get("type")
+    if format_type == "text":
+        return None
+    if format_type == "json_object":
+        return {"type": "json_object"}
+    if format_type != "json_schema":
+        raise AdapterError("unsupported text format", param="text.format.type")
+
+    name = value.get("name")
+    schema = value.get("schema")
+    if not isinstance(name, str) or not name:
+        raise AdapterError("json_schema requires a name", param="text.format.name")
+    if not isinstance(schema, dict):
+        raise AdapterError("json_schema requires a schema object", param="text.format.schema")
+    json_schema: dict[str, Any] = {"name": name, "schema": deepcopy(schema)}
+    if "strict" in value:
+        if not isinstance(value["strict"], bool):
+            raise AdapterError("json_schema strict must be a boolean", param="text.format.strict")
+        json_schema["strict"] = value["strict"]
+    if "description" in value:
+        if not isinstance(value["description"], str):
+            raise AdapterError(
+                "json_schema description must be a string",
+                param="text.format.description",
+            )
+        json_schema["description"] = value["description"]
+    return {"type": "json_schema", "json_schema": json_schema}
+
+
+def map_reasoning_effort(value: Any, compat: dict[str, Any]) -> Optional[str]:
+    allowed = {"none", "minimal", "low", "medium", "high", "xhigh"}
+    if not isinstance(value, str) or value not in allowed:
+        raise AdapterError("unsupported reasoning effort", param="reasoning.effort")
+    mapped = (compat.get("reasoning_effort_map") or {}).get(value, value)
+    if mapped is None:
+        return None
+    if not isinstance(mapped, str) or mapped not in allowed:
+        raise AdapterError("unsupported mapped reasoning effort", param="reasoning.effort")
+    return mapped
+
+
+def responses_to_chat_request(
+    body: Any,
+    model_map: dict[str, str],
+    compat: dict[str, Any],
+) -> tuple[dict[str, Any], ResponsesRequestContext]:
+    if not isinstance(body, dict):
+        raise AdapterError("request body must be a JSON object")
+    for stateful_field in ("previous_response_id", "conversation"):
+        if stateful_field in body:
+            raise AdapterError(
+                f"{stateful_field} cannot be represented by a Chat Completions upstream",
+                param=stateful_field,
+            )
+    if body.get("background") is True:
+        raise AdapterError(
+            "background generation cannot be represented by a Chat Completions upstream",
+            param="background",
+        )
+
+    client_model = body.get("model")
+    if not isinstance(client_model, str) or not client_model:
+        raise AdapterError("model is required", param="model")
+    upstream_model = model_map.get(client_model, client_model)
+    if not isinstance(upstream_model, str) or not upstream_model:
+        raise AdapterError("mapped model must be a non-empty string", param="model")
+
+    stream = body.get("stream", False)
+    if not isinstance(stream, bool):
+        raise AdapterError("stream must be a boolean", param="stream")
+    context = ResponsesRequestContext(
+        client_model=client_model,
+        upstream_model=upstream_model,
+        stream=stream,
+    )
+
+    messages: list[dict[str, Any]] = []
+    if "instructions" in body:
+        instructions = body["instructions"]
+        if not isinstance(instructions, str):
+            raise AdapterError("instructions must be a string", param="instructions")
+        messages.append({"role": "system", "content": instructions})
+    messages.extend(convert_response_input(body.get("input")))
+
+    tools = body.get("tools")
+    if tools not in (None, []):
+        raise AdapterError("tool conversion not initialized", param="tools")
+
+    chat_body: dict[str, Any] = {
+        "model": upstream_model,
+        "messages": messages,
+        "stream": stream,
+    }
+
+    reasoning = body.get("reasoning")
+    if reasoning is not None:
+        if not isinstance(reasoning, dict):
+            raise AdapterError("reasoning must be an object", param="reasoning")
+        if "effort" in reasoning:
+            mapped_effort = map_reasoning_effort(reasoning["effort"], compat)
+            if mapped_effort is not None:
+                chat_body["reasoning_effort"] = mapped_effort
+
+    if "max_output_tokens" in body:
+        max_tokens = body["max_output_tokens"]
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise AdapterError(
+                "max_output_tokens must be a positive integer",
+                param="max_output_tokens",
+            )
+        chat_body["max_completion_tokens"] = max_tokens
+
+    text_config = body.get("text")
+    if text_config is not None:
+        if not isinstance(text_config, dict):
+            raise AdapterError("text must be an object", param="text")
+        if "verbosity" in text_config:
+            verbosity = text_config["verbosity"]
+            if verbosity not in {"low", "medium", "high"}:
+                raise AdapterError("unsupported verbosity", param="text.verbosity")
+            chat_body["verbosity"] = verbosity
+        if "format" in text_config:
+            response_format = convert_text_format(text_config["format"])
+            if response_format is not None:
+                chat_body["response_format"] = response_format
+
+    if "parallel_tool_calls" in body:
+        parallel_tool_calls = body["parallel_tool_calls"]
+        if not isinstance(parallel_tool_calls, bool):
+            raise AdapterError(
+                "parallel_tool_calls must be a boolean",
+                param="parallel_tool_calls",
+            )
+        chat_body["parallel_tool_calls"] = parallel_tool_calls
+
+    if compat.get("pass_store") and "store" in body:
+        if not isinstance(body["store"], bool):
+            raise AdapterError("store must be a boolean", param="store")
+        chat_body["store"] = body["store"]
+    if compat.get("pass_prompt_cache_key") and "prompt_cache_key" in body:
+        if not isinstance(body["prompt_cache_key"], str):
+            raise AdapterError("prompt_cache_key must be a string", param="prompt_cache_key")
+        chat_body["prompt_cache_key"] = body["prompt_cache_key"]
+    if stream and compat.get("send_stream_options"):
+        chat_body["stream_options"] = {"include_usage": True}
+
+    return chat_body, context
+
+
 def should_stream_passthrough(protocol: str, method: str, path: str, body_json: Any) -> bool:
     """判断响应是否需要走流式透传，避免大 body 全量进内存。
 

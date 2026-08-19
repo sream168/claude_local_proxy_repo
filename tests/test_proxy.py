@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import unittest
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -9,6 +11,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from proxy import (
+    AdapterError,
     DEFAULT_CONFIG,
     ClientPool,
     ProxyConfig,
@@ -19,6 +22,7 @@ from proxy import (
     filter_headers_for_upstream,
     read_request_body,
     require_local_auth,
+    responses_to_chat_request,
 )
 
 
@@ -44,6 +48,13 @@ def test_config(**overrides: Any) -> ProxyConfig:
     data["local_auth"]["enabled"] = False
     data["allow_insecure_upstream_tls"] = False
     return ProxyConfig(data=data)
+
+
+FIXTURES = Path(__file__).with_name("fixtures")
+
+
+def load_fixture(name: str) -> Any:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
 def asgi_request(
@@ -387,3 +398,231 @@ class ClientPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limits.keepalive_expiry, 30)
         await pool.aclose()
         self.assertTrue(all(client.is_closed for _, client in created))
+
+
+class ResponsesRequestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.compat = deepcopy(DEFAULT_CONFIG["compat"]["openai"]["responses_to_chat"])
+
+    def test_codex_text_fixture_maps_model_messages_and_parameters(self) -> None:
+        body = load_fixture("codex_text_request.json")
+        original = deepcopy(body)
+
+        chat_body, context = responses_to_chat_request(
+            body,
+            {"gpt-5.5": "third-party-coder"},
+            self.compat,
+        )
+
+        self.assertEqual(body, original)
+        self.assertEqual(chat_body["model"], "third-party-coder")
+        self.assertEqual(context.client_model, "gpt-5.5")
+        self.assertEqual(context.upstream_model, "third-party-coder")
+        self.assertTrue(context.stream)
+        self.assertEqual(
+            chat_body["messages"][0],
+            {"role": "system", "content": "You are a coding assistant."},
+        )
+        self.assertEqual(chat_body["messages"][1]["role"], "system")
+        self.assertEqual(chat_body["messages"][2]["role"], "user")
+        self.assertEqual(chat_body["reasoning_effort"], "xhigh")
+        self.assertEqual(chat_body["max_completion_tokens"], 4096)
+        self.assertEqual(chat_body["verbosity"], "low")
+        self.assertTrue(chat_body["parallel_tool_calls"])
+        self.assertTrue(chat_body["stream"])
+        self.assertNotIn("store", chat_body)
+        self.assertNotIn("prompt_cache_key", chat_body)
+        self.assertNotIn("include", chat_body)
+        self.assertNotIn("client_metadata", chat_body)
+        self.assertNotIn("response_format", chat_body)
+
+    def test_string_input_becomes_user_message(self) -> None:
+        chat_body, _ = responses_to_chat_request(
+            {"model": "gpt-5.4", "input": "hello"},
+            {},
+            self.compat,
+        )
+        self.assertEqual(chat_body["messages"], [{"role": "user", "content": "hello"}])
+        self.assertFalse(chat_body["stream"])
+
+    def test_output_text_history_becomes_assistant_text(self) -> None:
+        body = {
+            "model": "gpt-5.5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "previous answer"}],
+                }
+            ],
+        }
+        chat_body, _ = responses_to_chat_request(body, {}, self.compat)
+        self.assertEqual(
+            chat_body["messages"],
+            [{"role": "assistant", "content": "previous answer"}],
+        )
+
+    def test_url_image_becomes_chat_image_url_part(self) -> None:
+        body = {
+            "model": "gpt-5.5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "inspect"},
+                        {"type": "input_image", "image_url": "https://images.test/a.png", "detail": "high"},
+                    ],
+                }
+            ],
+        }
+        chat_body, _ = responses_to_chat_request(body, {}, self.compat)
+        self.assertEqual(
+            chat_body["messages"][0]["content"],
+            [
+                {"type": "text", "text": "inspect"},
+                {"type": "image_url", "image_url": {"url": "https://images.test/a.png", "detail": "high"}},
+            ],
+        )
+
+    def test_effort_can_be_remapped_or_removed(self) -> None:
+        body = {"model": "gpt-5.5", "input": "hello", "reasoning": {"effort": "xhigh"}}
+        remapped = deepcopy(self.compat)
+        remapped["reasoning_effort_map"]["xhigh"] = "high"
+        chat_body, _ = responses_to_chat_request(body, {}, remapped)
+        self.assertEqual(chat_body["reasoning_effort"], "high")
+
+        removed = deepcopy(self.compat)
+        removed["reasoning_effort_map"]["xhigh"] = None
+        chat_body, _ = responses_to_chat_request(body, {}, removed)
+        self.assertNotIn("reasoning_effort", chat_body)
+
+    def test_text_formats_map_exactly(self) -> None:
+        cases = [
+            (
+                {"type": "json_object"},
+                {"type": "json_object"},
+            ),
+            (
+                {
+                    "type": "json_schema",
+                    "name": "result",
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+                    "strict": True,
+                    "description": "Result envelope",
+                },
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "result",
+                        "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+                        "strict": True,
+                        "description": "Result envelope",
+                    },
+                },
+            ),
+        ]
+        for response_format, expected in cases:
+            with self.subTest(response_format=response_format):
+                chat_body, _ = responses_to_chat_request(
+                    {"model": "gpt-5.5", "input": "hello", "text": {"format": response_format}},
+                    {},
+                    self.compat,
+                )
+                self.assertEqual(chat_body["response_format"], expected)
+
+    def test_reasoning_history_and_unknown_metadata_are_dropped(self) -> None:
+        body = {
+            "model": "gpt-5.5",
+            "input": [
+                {"type": "reasoning", "encrypted_content": "sensitive", "summary": []},
+                {"type": "message", "role": "user", "content": "hello"},
+            ],
+            "include": ["reasoning.encrypted_content"],
+            "client_metadata": {"trace": "drop-me"},
+        }
+        chat_body, _ = responses_to_chat_request(body, {}, self.compat)
+        self.assertEqual(chat_body["messages"], [{"role": "user", "content": "hello"}])
+        self.assertNotIn("include", chat_body)
+        self.assertNotIn("client_metadata", chat_body)
+
+    def test_optional_passthrough_flags_are_respected(self) -> None:
+        compat = deepcopy(self.compat)
+        compat.update(
+            {
+                "send_stream_options": True,
+                "pass_store": True,
+                "pass_prompt_cache_key": True,
+            }
+        )
+        chat_body, _ = responses_to_chat_request(
+            {
+                "model": "gpt-5.5",
+                "input": "hello",
+                "stream": True,
+                "store": False,
+                "prompt_cache_key": "cache-key",
+            },
+            {},
+            compat,
+        )
+        self.assertEqual(chat_body["stream_options"], {"include_usage": True})
+        self.assertFalse(chat_body["store"])
+        self.assertEqual(chat_body["prompt_cache_key"], "cache-key")
+
+    def test_stateful_fields_are_rejected_even_when_null(self) -> None:
+        for field in ("previous_response_id", "conversation"):
+            with self.subTest(field=field):
+                with self.assertRaises(AdapterError) as caught:
+                    responses_to_chat_request(
+                        {"model": "gpt-5.5", "input": "hello", field: None},
+                        {},
+                        self.compat,
+                    )
+                self.assertEqual(caught.exception.param, field)
+
+    def test_background_generation_is_rejected(self) -> None:
+        with self.assertRaises(AdapterError) as caught:
+            responses_to_chat_request(
+                {"model": "gpt-5.5", "input": "hello", "background": True},
+                {},
+                self.compat,
+            )
+        self.assertEqual(caught.exception.param, "background")
+
+    def test_invalid_or_unrepresentable_fields_have_precise_params(self) -> None:
+        cases = [
+            ({"input": "hello"}, "model"),
+            ({"model": "gpt-5.5", "input": "hello", "text": {"format": {"type": "xml"}}}, "text.format.type"),
+            (
+                {"model": "gpt-5.5", "input": "hello", "text": {"format": {"type": "json_schema", "name": "x"}}},
+                "text.format.schema",
+            ),
+            (
+                {
+                    "model": "gpt-5.5",
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_image", "file_id": "file_123"}],
+                        }
+                    ],
+                },
+                "input[0].content[0].image_url",
+            ),
+        ]
+        for body, param in cases:
+            with self.subTest(param=param):
+                with self.assertRaises(AdapterError) as caught:
+                    responses_to_chat_request(body, {}, self.compat)
+                self.assertEqual(caught.exception.param, param)
+
+    def test_non_empty_tools_are_deferred_to_tool_conversion_task(self) -> None:
+        with self.assertRaisesRegex(AdapterError, "tool conversion not initialized") as caught:
+            responses_to_chat_request(
+                {"model": "gpt-5.5", "input": "hello", "tools": [{"type": "function", "name": "f"}]},
+                {},
+                self.compat,
+            )
+        self.assertEqual(caught.exception.param, "tools")
