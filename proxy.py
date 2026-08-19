@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -422,11 +422,18 @@ def normalize_anthropic_content(content: Any) -> list[dict[str, Any]]:
     return [{"type": "text", "text": str(content)}]
 
 
-def ensure_openai_response_shape(payload: Any, *, streamed: bool, model_fallback: Optional[str] = None) -> Any:
+def ensure_openai_response_shape(
+    payload: Any,
+    *,
+    streamed: bool,
+    model_fallback: Optional[str] = None,
+    compat: Optional[dict[str, Any]] = None,
+) -> Any:
     if not isinstance(payload, dict):
         return payload
 
-    compat = DEFAULT_CONFIG["compat"]["openai"]
+    if compat is None:
+        compat = DEFAULT_CONFIG["compat"]["openai"]
 
     if streamed:
         # stream 分支实际由上游原样透传，这里不会被调用；保留接口签名以防误用。
@@ -444,15 +451,17 @@ def ensure_openai_response_shape(payload: Any, *, streamed: bool, model_fallback
         payload.setdefault("id", f"chatcmpl-proxy-{secrets.token_hex(8)}")
         payload.setdefault("created", 0)
         payload.setdefault("model", model_fallback)
-        payload.setdefault("system_fingerprint", "")
-        payload.setdefault(
-            "usage",
-            {
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-            },
-        )
+        if compat.get("inject_empty_system_fingerprint", True):
+            payload.setdefault("system_fingerprint", "")
+        if compat.get("inject_empty_usage", True):
+            payload.setdefault(
+                "usage",
+                {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+            )
         choices = payload.setdefault("choices", [])
         for index, choice in enumerate(choices):
             if not isinstance(choice, dict):
@@ -488,19 +497,27 @@ def ensure_openai_response_shape(payload: Any, *, streamed: bool, model_fallback
     return payload
 
 
-def ensure_anthropic_message_shape(payload: Any, *, model_fallback: Optional[str] = None) -> Any:
+def ensure_anthropic_message_shape(
+    payload: Any,
+    *,
+    model_fallback: Optional[str] = None,
+    compat: Optional[dict[str, Any]] = None,
+) -> Any:
     if not isinstance(payload, dict):
         return payload
 
-    compat = DEFAULT_CONFIG["compat"]["anthropic"]
+    if compat is None:
+        compat = DEFAULT_CONFIG["compat"]["anthropic"]
     payload.setdefault("id", f"msg_proxy_{secrets.token_hex(8)}")
     payload.setdefault("type", compat["default_message_type"])
     payload.setdefault("role", compat["default_role"])
     payload.setdefault("model", model_fallback)
-    payload["content"] = normalize_anthropic_content(payload.get("content"))
+    if "content" in payload or compat.get("inject_missing_content_as_text", True):
+        payload["content"] = normalize_anthropic_content(payload.get("content"))
     payload.setdefault("stop_reason", compat["default_stop_reason"])
     payload.setdefault("stop_sequence", None)
-    payload.setdefault("usage", {"input_tokens": 0, "output_tokens": 0})
+    if compat.get("inject_empty_usage", True):
+        payload.setdefault("usage", {"input_tokens": 0, "output_tokens": 0})
     return payload
 
 
@@ -588,6 +605,23 @@ def build_upstream_url(base_url: str, path: str) -> str:
     if base.endswith("/v1") and clean.startswith("v1/"):
         clean = clean[3:]
     return f"{base}/{clean}"
+
+
+def is_codex_request(request: Request) -> bool:
+    if request.query_params.get("client_version"):
+        return True
+    originator = request.headers.get("originator", "")
+    if originator.lower().startswith("codex"):
+        return True
+    return "codex" in request.headers.get("user-agent", "").lower()
+
+
+def normalize_codex_models_response(payload: Any) -> Any:
+    if isinstance(payload, dict) and isinstance(payload.get("models"), list):
+        return payload
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        return {"models": []}
+    return payload
 
 
 class ClientPool:
@@ -2353,6 +2387,7 @@ def should_stream_passthrough(protocol: str, method: str, path: str, body_json: 
 async def proxy_request(protocol: str, path: str, request: Request, cfg: ProxyConfig, pool: ClientPool) -> Response:
     require_local_auth(request, cfg)
     upstream = cfg.data["upstreams"][protocol]
+    canonical_path = canonical_api_path(path)
     body_json, body_raw = await read_request_body(request, cfg)
 
     if isinstance(body_json, dict):
@@ -2360,7 +2395,7 @@ async def proxy_request(protocol: str, path: str, request: Request, cfg: ProxyCo
         if model_map:
             body_json = apply_model_map(body_json, model_map)
 
-    if protocol == "anthropic" and path.rstrip("/") == "v1/messages/count_tokens":
+    if protocol == "anthropic" and canonical_path.rstrip("/") == "messages/count_tokens":
         return await handle_anthropic_count_tokens(path, request, cfg, pool, upstream, body_json, body_raw)
 
     auth_header, x_api_key = pick_upstream_key(request, upstream.get("api_key", ""))
@@ -2391,25 +2426,50 @@ async def proxy_request(protocol: str, path: str, request: Request, cfg: ProxyCo
                     await upstream_resp.aclose()
                 return build_upstream_error(upstream_resp)
 
+            close_lock = asyncio.Lock()
+            closed = False
+
+            async def close_once() -> None:
+                nonlocal closed
+                async with close_lock:
+                    if closed:
+                        return
+                    closed = True
+                    await upstream_resp.aclose()
+
             async def event_stream():
-                async for chunk in upstream_resp.aiter_raw():
-                    yield chunk
+                try:
+                    async for chunk in upstream_resp.aiter_raw():
+                        yield chunk
+                finally:
+                    await close_once()
 
             return StreamingResponse(
                 event_stream(),
                 status_code=upstream_resp.status_code,
                 media_type=upstream_resp.headers.get("content-type", "application/octet-stream"),
                 headers=extract_response_headers(upstream_resp.headers),
-                background=BackgroundTask(upstream_resp.aclose),
+                background=BackgroundTask(close_once),
             )
 
         upstream_resp = await client.request(**request_kwargs)
         payload = try_json(upstream_resp)
         if payload is not None:
             if protocol == "openai":
-                payload = ensure_openai_response_shape(payload, streamed=False, model_fallback=(body_json or {}).get("model"))
-            elif protocol == "anthropic" and path.rstrip("/") == "v1/messages":
-                payload = ensure_anthropic_message_shape(payload, model_fallback=(body_json or {}).get("model"))
+                payload = ensure_openai_response_shape(
+                    payload,
+                    streamed=False,
+                    model_fallback=(body_json or {}).get("model"),
+                    compat=cfg.data["compat"]["openai"],
+                )
+                if canonical_path.rstrip("/") == "models" and is_codex_request(request):
+                    payload = normalize_codex_models_response(payload)
+            elif protocol == "anthropic" and canonical_path.rstrip("/") == "messages":
+                payload = ensure_anthropic_message_shape(
+                    payload,
+                    model_fallback=(body_json or {}).get("model"),
+                    compat=cfg.data["compat"]["anthropic"],
+                )
             return JSONResponse(payload, status_code=upstream_resp.status_code, headers=extract_response_headers(upstream_resp.headers))
         return Response(
             content=upstream_resp.content,
@@ -2509,7 +2569,12 @@ def build_app(cfg: ProxyConfig, pool: Optional[ClientPool] = None) -> FastAPI:
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def root_proxy(path: str, request: Request):
-        if path == "v1/responses" or path.startswith("v1/responses/"):
+        canonical_path = canonical_api_path(path)
+        if canonical_path == "responses" or canonical_path.startswith("responses/"):
+            return await dispatch_openai_path(path, request, cfg, pool)
+        if canonical_path == "chat/completions":
+            return await dispatch_openai_path(path, request, cfg, pool)
+        if canonical_path == "models" and is_codex_request(request):
             return await dispatch_openai_path(path, request, cfg, pool)
         if path.startswith("v1/"):
             return await proxy_request("anthropic", path, request, cfg, pool)

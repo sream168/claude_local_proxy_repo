@@ -225,7 +225,12 @@ class ExistingRouteTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(pool.requests[0].url.path, "/anthropic/v1/messages")
-        self.assertEqual(response.json(), {"content": "ok"})
+        self.assertEqual(response.json()["type"], "message")
+        self.assertEqual(response.json()["role"], "assistant")
+        self.assertEqual(
+            response.json()["content"],
+            [{"type": "text", "text": "ok"}],
+        )
         await pool.aclose()
 
 
@@ -2326,3 +2331,279 @@ class CompatibilityRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(len(pool.requests), 1)
         await pool.aclose()
+
+
+class RouteNormalizationTests(unittest.IsolatedAsyncioTestCase):
+    async def request(
+        self,
+        cfg: ProxyConfig,
+        pool: RecordingPool,
+        method: str,
+        path: str,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        app = build_app(cfg, pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            return await client.request(method, path, **kwargs)
+
+    async def test_anthropic_paths_have_exactly_one_v1_segment(self) -> None:
+        cases = [
+            ("https://anthropic.test/v1", "/v1/messages", "/v1/messages"),
+            ("https://anthropic.test", "/v1/messages", "/v1/messages"),
+            ("https://anthropic.test/v1", "/anthropic/messages", "/v1/messages"),
+        ]
+        for base_url, request_path, expected_path in cases:
+            with self.subTest(base_url=base_url, request_path=request_path):
+                pool = RecordingPool(
+                    lambda request: httpx.Response(
+                        200,
+                        json={"content": "ok"},
+                        request=request,
+                    )
+                )
+                cfg = test_config(upstreams={"anthropic": {"base_url": base_url}})
+                response = await self.request(
+                    cfg,
+                    pool,
+                    "POST",
+                    request_path,
+                    json={"model": "claude-test", "messages": []},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(pool.requests[0].url.path, expected_path)
+                self.assertEqual(response.json()["type"], "message")
+                await pool.aclose()
+
+    async def test_direct_chat_paths_route_to_one_openai_chat_endpoint(self) -> None:
+        for path in (
+            "/v1/chat/completions",
+            "/openai/chat/completions",
+            "/openai/v1/chat/completions",
+        ):
+            with self.subTest(path=path):
+                pool = RecordingPool(
+                    lambda request: httpx.Response(
+                        200,
+                        json={
+                            "id": "chatcmpl_direct",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop",
+                            }],
+                        },
+                        request=request,
+                    )
+                )
+                cfg = test_config(
+                    upstreams={"openai": {"base_url": "https://openai.test/v1"}},
+                    model_map={"openai": {"gpt-5.5": "mapped-coder"}},
+                )
+                response = await self.request(
+                    cfg,
+                    pool,
+                    "POST",
+                    path,
+                    json={"model": "gpt-5.5", "messages": []},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(pool.requests[0].url.host, "openai.test")
+                self.assertEqual(pool.requests[0].url.path, "/v1/chat/completions")
+                self.assertEqual(json.loads(pool.requests[0].content)["model"], "mapped-coder")
+                await pool.aclose()
+
+    async def test_direct_chat_stream_is_raw_backpressured_and_closed_once(self) -> None:
+        raw_sse = b'data: {"choices":[{"delta":{"content":"raw"}}]}\n\ndata: [DONE]\n\n'
+        first_end = raw_sse.index(b"\n\n") + 2
+        for path in (
+            "/v1/chat/completions",
+            "/openai/chat/completions",
+            "/openai/v1/chat/completions",
+        ):
+            with self.subTest(path=path):
+                stream = GatedAsyncByteStream(
+                    [raw_sse[:first_end], raw_sse[first_end:]],
+                    gate_after_first=True,
+                )
+                pool = RecordingPool(
+                    lambda request: httpx.Response(
+                        200,
+                        headers={
+                            "content-type": "text/event-stream",
+                            "x-upstream-request-id": "req-direct",
+                            "connection": "x-private",
+                            "x-private": "blocked",
+                        },
+                        stream=stream,
+                        request=request,
+                    )
+                )
+                cfg = test_config(
+                    upstreams={"openai": {"base_url": "https://openai.test/v1"}},
+                    model_map={"openai": {"gpt-5.5": "mapped-coder"}},
+                )
+                app = build_app(cfg, pool=pool)
+                exchange = DirectASGIExchange(
+                    path,
+                    {"model": "gpt-5.5", "messages": [], "stream": True},
+                )
+                task = asyncio.create_task(app(exchange.scope, exchange.receive, exchange.send))
+
+                await asyncio.wait_for(exchange.first_body.wait(), timeout=2)
+                await asyncio.wait_for(stream.blocked.wait(), timeout=2)
+                self.assertFalse(stream.gate.is_set())
+                self.assertEqual(stream.close_calls, 0)
+                stream.gate.set()
+                await asyncio.wait_for(task, timeout=2)
+
+                self.assertEqual(exchange.response_body, raw_sse)
+                self.assertTrue(
+                    exchange.response_headers[b"content-type"].startswith(b"text/event-stream")
+                )
+                self.assertEqual(
+                    exchange.response_headers[b"x-upstream-request-id"],
+                    b"req-direct",
+                )
+                self.assertNotIn(b"x-private", exchange.response_headers)
+                self.assertEqual(json.loads(pool.requests[0].content)["model"], "mapped-coder")
+                self.assertEqual(stream.close_calls, 1)
+                await pool.aclose()
+
+    async def test_direct_chat_cancellation_closes_each_route_once(self) -> None:
+        first = b'data: {"choices":[]}\n\n'
+        for path in (
+            "/v1/chat/completions",
+            "/openai/chat/completions",
+            "/openai/v1/chat/completions",
+        ):
+            with self.subTest(path=path):
+                stream = GatedAsyncByteStream([first, b"data: [DONE]\n\n"], gate_after_first=True)
+                pool = RecordingPool(
+                    lambda request: httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream"},
+                        stream=stream,
+                        request=request,
+                    )
+                )
+                app = build_app(test_config(), pool=pool)
+                exchange = DirectASGIExchange(
+                    path,
+                    {"model": "gpt-5.5", "messages": [], "stream": True},
+                )
+                task = asyncio.create_task(app(exchange.scope, exchange.receive, exchange.send))
+                await asyncio.wait_for(exchange.first_body.wait(), timeout=2)
+                await asyncio.wait_for(stream.blocked.wait(), timeout=2)
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                self.assertEqual(stream.close_calls, 1)
+                await pool.aclose()
+
+    async def test_codex_markers_select_openai_models_and_exact_discovery_envelope(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "unvalidated-model"}]},
+                request=request,
+            )
+
+        cfg = test_config(
+            upstreams={
+                "openai": {"base_url": "https://openai.test/v1"},
+                "anthropic": {"base_url": "https://anthropic.test/v1"},
+            }
+        )
+        cases = [
+            ("/v1/models", {}, "anthropic.test", False),
+            ("/v1/models?client_version=0.144.6", {}, "openai.test", True),
+            ("/v1/models", {"originator": "codex_exec"}, "openai.test", True),
+            ("/v1/models", {"user-agent": "codex-cli/0.144.6"}, "openai.test", True),
+            ("/openai/v1/models", {}, "openai.test", False),
+            ("/openai/v1/models", {"originator": "codex_exec"}, "openai.test", True),
+        ]
+        for path, headers, expected_host, codex_envelope in cases:
+            with self.subTest(path=path, headers=headers):
+                pool = RecordingPool(handler)
+                response = await self.request(cfg, pool, "GET", path, headers=headers)
+                self.assertEqual(pool.requests[0].url.host, expected_host)
+                if codex_envelope:
+                    self.assertEqual(
+                        response.content,
+                        (FIXTURES / "codex_models_response.json").read_text().strip().encode(),
+                    )
+                else:
+                    self.assertEqual(response.json()["object"], "list")
+                await pool.aclose()
+
+    async def test_native_models_envelope_is_preserved_for_codex(self) -> None:
+        native = {"models": [{"slug": "configured-model"}], "next": None}
+        pool = RecordingPool(
+            lambda request: httpx.Response(200, json=native, request=request)
+        )
+        response = await self.request(
+            test_config(),
+            pool,
+            "GET",
+            "/openai/v1/models",
+            headers={"originator": "codex_exec"},
+        )
+        self.assertEqual(response.json(), native)
+        await pool.aclose()
+
+    async def test_runtime_compat_flags_control_shape_injection(self) -> None:
+        openai_pool = RecordingPool(
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "choices": [{
+                        "message": {"content": "ok"},
+                        "finish_reason": "stop",
+                    }]
+                },
+                request=request,
+            )
+        )
+        openai_cfg = test_config(
+            compat={
+                "openai": {
+                    "inject_empty_usage": False,
+                    "inject_empty_system_fingerprint": False,
+                }
+            }
+        )
+        openai_response = await self.request(
+            openai_cfg,
+            openai_pool,
+            "POST",
+            "/v1/chat/completions",
+            json={"model": "gpt-5.5", "messages": []},
+        )
+        self.assertNotIn("usage", openai_response.json())
+        self.assertNotIn("system_fingerprint", openai_response.json())
+        await openai_pool.aclose()
+
+        anthropic_pool = RecordingPool(
+            lambda request: httpx.Response(200, json={"model": "claude-test"}, request=request)
+        )
+        anthropic_cfg = test_config(
+            compat={
+                "anthropic": {
+                    "inject_empty_usage": False,
+                    "inject_missing_content_as_text": False,
+                }
+            }
+        )
+        anthropic_response = await self.request(
+            anthropic_cfg,
+            anthropic_pool,
+            "POST",
+            "/anthropic/messages",
+            json={"model": "claude-test", "messages": []},
+        )
+        self.assertNotIn("usage", anthropic_response.json())
+        self.assertNotIn("content", anthropic_response.json())
+        await anthropic_pool.aclose()
