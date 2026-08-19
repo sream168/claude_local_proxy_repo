@@ -59,6 +59,7 @@ class GatedAsyncByteStream(httpx.AsyncByteStream):
         self.iteration_started = False
         self.closed_before_iteration = False
         self.close_calls = 0
+        self.yield_count = 0
 
     async def __aiter__(self):
         self.iteration_started = True
@@ -66,6 +67,7 @@ class GatedAsyncByteStream(httpx.AsyncByteStream):
             if index == 1 and self.gate_after_first:
                 self.blocked.set()
                 await self.gate.wait()
+            self.yield_count += 1
             yield chunk
 
     async def aclose(self) -> None:
@@ -2028,4 +2030,299 @@ class StreamingAdapterIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 501, path)
 
         self.assertEqual(pool.requests, [])
+        await pool.aclose()
+
+
+def successful_chat_sse(text: str = "ok") -> bytes:
+    return (
+        "data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl_retry",
+                "created": 1787144000,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": text},
+                    "finish_reason": None,
+                }],
+            },
+            separators=(",", ":"),
+        )
+        + "\n\n"
+        + "data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl_retry",
+                "created": 1787144000,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop",
+                }],
+            },
+            separators=(",", ":"),
+        )
+        + "\n\ndata: [DONE]\n\n"
+    ).encode()
+
+
+class AdapterErrorTests(unittest.IsolatedAsyncioTestCase):
+    async def request_with_pool(
+        self,
+        pool: RecordingPool,
+        *,
+        stream: bool = False,
+    ) -> httpx.Response:
+        app = build_app(test_config(), pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            return await client.post(
+                "/v1/responses",
+                json={"model": "gpt-5.5", "input": "safe prompt", "stream": stream},
+            )
+
+    async def test_structured_400_and_422_errors_preserve_openai_fields(self) -> None:
+        for status_code in (400, 422):
+            with self.subTest(status_code=status_code):
+                upstream_error = {
+                    "error": {
+                        "message": "temperature is not supported",
+                        "type": "invalid_request_error",
+                        "code": "unsupported_parameter",
+                        "param": "temperature",
+                    }
+                }
+                pool = RecordingPool(
+                    lambda request: httpx.Response(
+                        status_code,
+                        json=upstream_error,
+                        request=request,
+                    )
+                )
+                response = await self.request_with_pool(pool)
+                self.assertEqual(response.status_code, status_code)
+                self.assertEqual(response.json(), upstream_error)
+                self.assertEqual(len(pool.requests), 1)
+                await pool.aclose()
+
+    async def test_large_non_json_error_is_bounded_closed_and_redacted(self) -> None:
+        authorization_canary = "Bearer never-reflect-this"
+        api_key_canary = "x-api-key-never-reflect-this"
+        prompt_canary = "prompt-never-reflect-this"
+        stream = GatedAsyncByteStream([
+            b"x" * (32 * 1024),
+            b"y" * (32 * 1024),
+            b"z",
+            (authorization_canary + api_key_canary + prompt_canary).encode(),
+        ])
+        pool = RecordingPool(
+            lambda request: httpx.Response(
+                502,
+                headers={"content-type": "text/plain"},
+                stream=stream,
+                request=request,
+            )
+        )
+        response = await self.request_with_pool(pool)
+        rendered = response.text
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("truncated", rendered.lower())
+        self.assertNotIn(authorization_canary, rendered)
+        self.assertNotIn(api_key_canary, rendered)
+        self.assertNotIn(prompt_canary, rendered)
+        self.assertEqual(stream.yield_count, 3)
+        self.assertEqual(stream.close_calls, 1)
+        await pool.aclose()
+
+    async def test_auth_rate_limit_server_and_timeout_failures_never_retry(self) -> None:
+        for status_code in (401, 403, 429, 500, 503):
+            with self.subTest(status_code=status_code):
+                pool = RecordingPool(
+                    lambda request, status=status_code: httpx.Response(
+                        status,
+                        json={"error": {"message": "no retry", "param": "verbosity"}},
+                        request=request,
+                    )
+                )
+                response = await self.request_with_pool(pool)
+                self.assertEqual(response.status_code, status_code)
+                self.assertEqual(len(pool.requests), 1)
+                await pool.aclose()
+
+        timeout_pool = RecordingPool(
+            lambda request: (_ for _ in ()).throw(httpx.ReadTimeout("timed out", request=request))
+        )
+        response = await self.request_with_pool(timeout_pool)
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(len(timeout_pool.requests), 1)
+        await timeout_pool.aclose()
+
+    async def test_stream_request_upstream_error_is_json_before_any_sse_start(self) -> None:
+        pool = RecordingPool(
+            lambda request: httpx.Response(
+                429,
+                json={"error": {"message": "slow down", "type": "rate_limit_error"}},
+                request=request,
+            )
+        )
+        response = await self.request_with_pool(pool, stream=True)
+        self.assertEqual(response.status_code, 429)
+        self.assertTrue(response.headers["content-type"].startswith("application/json"))
+        self.assertFalse(response.headers["content-type"].startswith("text/event-stream"))
+        await pool.aclose()
+
+
+class CompatibilityRetryTests(unittest.IsolatedAsyncioTestCase):
+    optional_fields = (
+        "verbosity",
+        "reasoning_effort",
+        "parallel_tool_calls",
+        "stream_options",
+        "store",
+        "prompt_cache_key",
+    )
+
+    def config(self, *, retry: bool = True) -> ProxyConfig:
+        return test_config(
+            compat={
+                "openai": {
+                    "responses_to_chat": {
+                        "retry_without_unsupported_optional_fields": retry,
+                        "send_stream_options": True,
+                        "pass_store": True,
+                        "pass_prompt_cache_key": True,
+                    }
+                }
+            }
+        )
+
+    def body(self) -> dict[str, Any]:
+        return {
+            "model": "gpt-5.5",
+            "input": "retry safely",
+            "stream": True,
+            "reasoning": {"effort": "high"},
+            "text": {"verbosity": "low"},
+            "parallel_tool_calls": True,
+            "store": False,
+            "prompt_cache_key": "cache-key",
+        }
+
+    async def post(self, cfg: ProxyConfig, pool: RecordingPool) -> httpx.Response:
+        app = build_app(cfg, pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            return await client.post("/v1/responses", json=self.body())
+
+    async def test_each_exact_optional_field_retries_once_for_400_and_422(self) -> None:
+        for status_code in (400, 422):
+            for field in self.optional_fields:
+                with self.subTest(status_code=status_code, field=field):
+                    responses: list[httpx.Response] = []
+
+                    def handler(request: httpx.Request) -> httpx.Response:
+                        if len(responses) == 0:
+                            response = httpx.Response(
+                                status_code,
+                                json={
+                                    "error": {
+                                        "message": f"unsupported parameter: {field}",
+                                        "type": "invalid_request_error",
+                                        "code": "unsupported_parameter",
+                                        "param": field,
+                                    }
+                                },
+                                request=request,
+                            )
+                        else:
+                            response = httpx.Response(
+                                200,
+                                headers={"content-type": "text/event-stream"},
+                                content=successful_chat_sse(),
+                                request=request,
+                            )
+                        responses.append(response)
+                        return response
+
+                    pool = RecordingPool(handler)
+                    response = await self.post(self.config(), pool)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(len(pool.requests), 2)
+                    self.assertTrue(responses[0].is_closed)
+                    first_body = json.loads(pool.requests[0].content)
+                    second_body = json.loads(pool.requests[1].content)
+                    self.assertIn(field, first_body)
+                    self.assertNotIn(field, second_body)
+                    self.assertEqual(
+                        second_body,
+                        {key: value for key, value in first_body.items() if key != field},
+                    )
+                    await pool.aclose()
+
+    async def test_second_rejection_is_returned_without_third_request(self) -> None:
+        responses: list[httpx.Response] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            response = httpx.Response(
+                400,
+                json={"error": {"message": "unsupported", "param": "verbosity"}},
+                request=request,
+            )
+            responses.append(response)
+            return response
+
+        pool = RecordingPool(handler)
+        response = await self.post(self.config(), pool)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(len(pool.requests), 2)
+        self.assertTrue(all(item.is_closed for item in responses))
+        await pool.aclose()
+
+    async def test_anchored_message_can_retry_but_arbitrary_substring_cannot(self) -> None:
+        cases = [
+            ("Unsupported parameter: 'verbosity'.", 2),
+            ("Prompt mentioned unsupported parameter verbosity in prose", 1),
+        ]
+        for message, expected_requests in cases:
+            with self.subTest(message=message):
+                calls = 0
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return httpx.Response(
+                            400,
+                            json={"error": {"message": message}},
+                            request=request,
+                        )
+                    return httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream"},
+                        content=successful_chat_sse(),
+                        request=request,
+                    )
+
+                pool = RecordingPool(handler)
+                response = await self.post(self.config(), pool)
+                self.assertEqual(len(pool.requests), expected_requests)
+                self.assertEqual(response.status_code, 200 if expected_requests == 2 else 400)
+                await pool.aclose()
+
+    async def test_retry_switch_disables_compatibility_retry(self) -> None:
+        pool = RecordingPool(
+            lambda request: httpx.Response(
+                400,
+                json={"error": {"message": "unsupported", "param": "verbosity"}},
+                request=request,
+            )
+        )
+        response = await self.post(self.config(retry=False), pool)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(len(pool.requests), 1)
         await pool.aclose()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import time
 from copy import deepcopy
@@ -17,6 +18,18 @@ import yaml
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
+
+MAX_UPSTREAM_ERROR_BODY_BYTES = 64 * 1024
+OPTIONAL_CHAT_COMPAT_FIELDS = frozenset(
+    {
+        "verbosity",
+        "reasoning_effort",
+        "parallel_tool_calls",
+        "stream_options",
+        "store",
+        "prompt_cache_key",
+    }
+)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen_host": "127.0.0.1",
@@ -2013,6 +2026,77 @@ def generic_upstream_error_response(status_code: int) -> JSONResponse:
     )
 
 
+async def read_bounded_response_body(
+    response: httpx.Response,
+    limit: int = MAX_UPSTREAM_ERROR_BODY_BYTES,
+) -> tuple[bytes, bool]:
+    collected = bytearray()
+    sentinel_limit = limit + 1
+    async for chunk in response.aiter_bytes():
+        remaining = sentinel_limit - len(collected)
+        if remaining <= 0:
+            break
+        collected.extend(chunk[:remaining])
+        if len(collected) >= sentinel_limit:
+            break
+    truncated = len(collected) > limit
+    return bytes(collected[:limit]), truncated
+
+
+def normalize_openai_error(
+    status_code: int,
+    body: bytes,
+    *,
+    truncated: bool,
+) -> tuple[JSONResponse, Any]:
+    parsed: Any = None
+    if not truncated:
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            parsed = None
+    upstream_error = parsed.get("error") if isinstance(parsed, dict) else None
+    if isinstance(upstream_error, dict):
+        message = upstream_error.get("message")
+        normalized_error = {
+            "message": message if isinstance(message, str) else f"upstream returned HTTP {status_code}",
+            "type": upstream_error.get("type") or "upstream_error",
+            "code": upstream_error.get("code"),
+            "param": upstream_error.get("param"),
+        }
+    else:
+        suffix = " (truncated)" if truncated else ""
+        normalized_error = {
+            "message": f"upstream returned a non-JSON HTTP {status_code} error{suffix}",
+            "type": "upstream_error",
+            "code": None,
+            "param": None,
+        }
+    return JSONResponse({"error": normalized_error}, status_code=status_code), parsed
+
+
+def unsupported_optional_field_from_error(payload: Any) -> Optional[str]:
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return None
+    param = error.get("param")
+    if param is not None:
+        return param if isinstance(param, str) and param in OPTIONAL_CHAT_COMPAT_FIELDS else None
+    message = error.get("message")
+    if not isinstance(message, str):
+        return None
+    patterns = (
+        r"(?:unsupported|unknown|unrecognized)\s+(?:request\s+)?(?:parameter|argument(?:\s+supplied)?)\s*(?::|\s)\s*['\"]?([a-z_][a-z0-9_]*)['\"]?\.?",
+        r"(?:parameter\s+)?['\"]?([a-z_][a-z0-9_]*)['\"]?\s+is\s+not\s+supported(?:\s+by\s+this\s+model)?\.?",
+    )
+    for pattern in patterns:
+        matched = re.fullmatch(pattern, message.strip(), flags=re.IGNORECASE)
+        if matched:
+            field_name = matched.group(1).lower()
+            return field_name if field_name in OPTIONAL_CHAT_COMPAT_FIELDS else None
+    return None
+
+
 async def send_chat_request(
     client: httpx.AsyncClient,
     *,
@@ -2029,6 +2113,69 @@ async def send_chat_request(
         json=body,
     )
     return await client.send(upstream_request, stream=True)
+
+
+async def send_chat_request_with_optional_retry(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
+    headers: dict[str, str],
+    params: Any,
+    body: dict[str, Any],
+    compat: dict[str, Any],
+) -> tuple[Optional[httpx.Response], Optional[JSONResponse]]:
+    upstream_resp = await send_chat_request(
+        client,
+        url=url,
+        headers=headers,
+        params=params,
+        body=body,
+    )
+    if 200 <= upstream_resp.status_code < 300:
+        return upstream_resp, None
+
+    status_code = upstream_resp.status_code
+    try:
+        error_body, truncated = await read_bounded_response_body(upstream_resp)
+        normalized_error, parsed_error = normalize_openai_error(
+            status_code,
+            error_body,
+            truncated=truncated,
+        )
+    finally:
+        await upstream_resp.aclose()
+
+    retry_field = None
+    if (
+        compat.get("retry_without_unsupported_optional_fields")
+        and status_code in {400, 422}
+    ):
+        retry_field = unsupported_optional_field_from_error(parsed_error)
+    if retry_field is None or retry_field not in body:
+        return None, normalized_error
+
+    retry_body = deepcopy(body)
+    retry_body.pop(retry_field, None)
+    retry_resp = await send_chat_request(
+        client,
+        url=url,
+        headers=headers,
+        params=params,
+        body=retry_body,
+    )
+    if 200 <= retry_resp.status_code < 300:
+        return retry_resp, None
+
+    try:
+        retry_error_body, retry_truncated = await read_bounded_response_body(retry_resp)
+        retry_error, _ = normalize_openai_error(
+            retry_resp.status_code,
+            retry_error_body,
+            truncated=retry_truncated,
+        )
+        return None, retry_error
+    finally:
+        await retry_resp.aclose()
 
 
 async def handle_openai_responses(
@@ -2059,12 +2206,13 @@ async def handle_openai_responses(
     )
     client = pool.get("openai")
     try:
-        upstream_resp = await send_chat_request(
+        upstream_resp, upstream_error = await send_chat_request_with_optional_retry(
             client,
             url=upstream_url,
             headers=headers,
             params=request.query_params,
             body=chat_body,
+            compat=cfg.responses_to_chat,
         )
     except httpx.HTTPError as exc:
         return adapter_error_response(
@@ -2073,12 +2221,12 @@ async def handle_openai_responses(
                 status_code=502,
             )
         )
-
-    if upstream_resp.status_code < 200 or upstream_resp.status_code >= 300:
-        try:
-            return generic_upstream_error_response(upstream_resp.status_code)
-        finally:
-            await upstream_resp.aclose()
+    if upstream_error is not None:
+        return upstream_error
+    if upstream_resp is None:
+        return adapter_error_response(
+            AdapterError("upstream request did not return a response", status_code=502)
+        )
 
     if context.stream:
         close_lock = asyncio.Lock()
