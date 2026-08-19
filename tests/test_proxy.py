@@ -1644,3 +1644,191 @@ class ResponsesStreamTests(unittest.TestCase):
             events[-1]["response"]["incomplete_details"],
             {"reason": "max_output_tokens"},
         )
+
+
+class NonStreamingAdapterIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def completion(self) -> dict[str, Any]:
+        return {
+            "id": "chatcmpl_adapter",
+            "object": "chat.completion",
+            "created": 1787144000,
+            "model": "third-party-coder",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hello"},
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 2,
+                "completion_tokens": 1,
+                "total_tokens": 3,
+            },
+        }
+
+    async def test_both_responses_entries_adapt_to_one_canonical_chat_path(self) -> None:
+        for path in ("/v1/responses", "/openai/v1/responses"):
+            with self.subTest(path=path):
+                pool = RecordingPool(
+                    lambda request: httpx.Response(
+                        200,
+                        json=self.completion(),
+                        request=request,
+                    )
+                )
+                cfg = test_config(
+                    upstreams={
+                        "openai": {
+                            "base_url": "https://upstream.test/v1",
+                            "api_key": "upstream-secret",
+                        }
+                    },
+                    model_map={"openai": {"gpt-5.5": "third-party-coder"}},
+                )
+                app = build_app(cfg, pool=pool)
+                body = {**load_fixture("codex_text_request.json"), "stream": False}
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://proxy.test",
+                ) as client:
+                    response = await client.post(
+                        path,
+                        json=body,
+                        headers={"authorization": "Bearer client-secret"},
+                    )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(pool.requests), 1)
+                upstream_request = pool.requests[0]
+                self.assertEqual(upstream_request.url.path, "/v1/chat/completions")
+                self.assertNotIn("/v1/v1/", str(upstream_request.url))
+                upstream_body = json.loads(upstream_request.content)
+                self.assertEqual(upstream_body["model"], "third-party-coder")
+                self.assertEqual(upstream_body["messages"][0]["role"], "system")
+                self.assertEqual(
+                    upstream_request.headers["authorization"],
+                    "Bearer upstream-secret",
+                )
+                self.assertEqual(upstream_request.headers["x-api-key"], "upstream-secret")
+                payload = response.json()
+                self.assertEqual(payload["object"], "response")
+                self.assertEqual(payload["model"], "gpt-5.5")
+                self.assertEqual(payload["output"][0]["content"][0]["text"], "hello")
+                await pool.aclose()
+
+    async def test_incoming_auth_is_forwarded_when_no_upstream_key_is_configured(self) -> None:
+        pool = RecordingPool(
+            lambda request: httpx.Response(200, json=self.completion(), request=request)
+        )
+        app = build_app(test_config(), pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            response = await client.post(
+                "/openai/responses",
+                json={"model": "gpt-5.5", "input": "hi", "stream": False},
+                headers={
+                    "authorization": "Bearer client-token",
+                    "x-api-key": "client-x-key",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(pool.requests[0].headers["authorization"], "Bearer client-token")
+        self.assertEqual(pool.requests[0].headers["x-api-key"], "client-x-key")
+        await pool.aclose()
+
+    async def test_adapter_validation_errors_use_openai_error_shape(self) -> None:
+        pool = RecordingPool(
+            lambda request: httpx.Response(500, request=request)
+        )
+        app = build_app(test_config(), pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            response = await client.post("/v1/responses", json={"input": "missing model"})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {
+            "error": {
+                "message": "model is required",
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": None,
+            }
+        })
+        self.assertEqual(pool.requests, [])
+        await pool.aclose()
+
+    async def test_non_success_upstream_status_is_preserved_without_reading_body(self) -> None:
+        pool = RecordingPool(
+            lambda request: httpx.Response(
+                429,
+                content=b"diagnostic body deferred until bounded error task",
+                request=request,
+            )
+        )
+        app = build_app(test_config(), pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            response = await client.post(
+                "/v1/responses",
+                json={"model": "gpt-5.5", "input": "hi", "stream": False},
+            )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.json()["error"]["type"], "upstream_error")
+        await pool.aclose()
+
+    async def test_disabled_adapter_directly_proxies_responses_to_openai(self) -> None:
+        for path in ("/v1/responses", "/openai/responses"):
+            with self.subTest(path=path):
+                pool = RecordingPool(
+                    lambda request: httpx.Response(
+                        200,
+                        json={"object": "response", "status": "completed", "output": []},
+                        request=request,
+                    )
+                )
+                cfg = test_config(
+                    upstreams={"openai": {"base_url": "https://upstream.test/v1"}},
+                    compat={"openai": {"responses_to_chat": {"enabled": False}}},
+                )
+                app = build_app(cfg, pool=pool)
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://proxy.test",
+                ) as client:
+                    response = await client.post(
+                        path,
+                        json={"model": "gpt-5.5", "input": "direct", "stream": False},
+                    )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(pool.requests[0].url.path, "/v1/responses")
+                self.assertEqual(json.loads(pool.requests[0].content)["input"], "direct")
+                await pool.aclose()
+
+    async def test_unsupported_responses_methods_and_suboperations_are_not_misrouted(self) -> None:
+        pool = RecordingPool(lambda request: httpx.Response(599, request=request))
+        app = build_app(test_config(), pool=pool)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://proxy.test",
+        ) as client:
+            for path in ("/v1/responses", "/openai/v1/responses", "/openai/responses"):
+                response = await client.get(path)
+                self.assertEqual(response.status_code, 405, path)
+            for path in (
+                "/v1/responses/resp_1",
+                "/openai/v1/responses/resp_1/cancel",
+                "/openai/responses/resp_1/input_items",
+            ):
+                response = await client.post(path)
+                self.assertEqual(response.status_code, 501, path)
+
+        self.assertEqual(pool.requests, [])
+        await pool.aclose()

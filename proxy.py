@@ -563,8 +563,17 @@ async def read_request_body(request: Request, cfg: ProxyConfig) -> tuple[Any, by
     return None, raw
 
 
+def canonical_api_path(path: str) -> str:
+    clean = path.lstrip("/")
+    return clean[3:] if clean.startswith("v1/") else clean
+
+
 def build_upstream_url(base_url: str, path: str) -> str:
-    return urljoin(base_url.rstrip("/") + "/", path.lstrip("/"))
+    base = base_url.rstrip("/")
+    clean = path.lstrip("/")
+    if base.endswith("/v1") and clean.startswith("v1/"):
+        clean = clean[3:]
+    return f"{base}/{clean}"
 
 
 class ClientPool:
@@ -1974,6 +1983,170 @@ class ResponsesStreamTranslator:
         return output
 
 
+def adapter_error_response(error: AdapterError) -> JSONResponse:
+    error_type = "invalid_request_error" if error.status_code < 500 else "server_error"
+    return JSONResponse(
+        {
+            "error": {
+                "message": str(error),
+                "type": error_type,
+                "param": error.param,
+                "code": None,
+            }
+        },
+        status_code=error.status_code,
+    )
+
+
+def generic_upstream_error_response(status_code: int) -> JSONResponse:
+    return JSONResponse(
+        {
+            "error": {
+                "message": f"upstream Chat Completions returned HTTP {status_code}",
+                "type": "upstream_error",
+                "param": None,
+                "code": None,
+            }
+        },
+        status_code=status_code,
+    )
+
+
+async def send_chat_request(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
+    headers: dict[str, str],
+    params: Any,
+    body: dict[str, Any],
+) -> httpx.Response:
+    upstream_request = client.build_request(
+        "POST",
+        url,
+        headers=headers,
+        params=params,
+        json=body,
+    )
+    return await client.send(upstream_request, stream=True)
+
+
+async def handle_openai_responses(
+    request: Request,
+    cfg: ProxyConfig,
+    pool: ClientPool,
+) -> Response:
+    require_local_auth(request, cfg)
+    body_json, _ = await read_request_body(request, cfg)
+    try:
+        chat_body, context = responses_to_chat_request(
+            body_json,
+            cfg.data.get("model_map", {}).get("openai", {}) or {},
+            cfg.responses_to_chat,
+        )
+    except AdapterError as exc:
+        return adapter_error_response(exc)
+
+    upstream = cfg.data["upstreams"]["openai"]
+    auth_header, x_api_key = pick_upstream_key(
+        request,
+        upstream.get("api_key", ""),
+    )
+    headers = filter_headers_for_upstream(request, auth_header, x_api_key)
+    upstream_url = build_upstream_url(
+        upstream["base_url"],
+        cfg.responses_to_chat["chat_completions_path"],
+    )
+    client = pool.get("openai")
+    try:
+        upstream_resp = await send_chat_request(
+            client,
+            url=upstream_url,
+            headers=headers,
+            params=request.query_params,
+            body=chat_body,
+        )
+    except httpx.HTTPError as exc:
+        return adapter_error_response(
+            AdapterError(
+                f"OpenAI-compatible upstream request failed: {exc}",
+                status_code=502,
+            )
+        )
+
+    if upstream_resp.status_code < 200 or upstream_resp.status_code >= 300:
+        try:
+            return generic_upstream_error_response(upstream_resp.status_code)
+        finally:
+            await upstream_resp.aclose()
+
+    if context.stream:
+        await upstream_resp.aclose()
+        return adapter_error_response(
+            AdapterError("streaming Responses adaptation is not available", status_code=501)
+        )
+
+    try:
+        await upstream_resp.aread()
+        try:
+            payload = upstream_resp.json()
+        except (TypeError, ValueError) as exc:
+            raise AdapterError(
+                "Chat Completions upstream returned invalid JSON",
+                status_code=502,
+            ) from exc
+        converted = chat_completion_to_response(payload, context)
+        return JSONResponse(
+            converted,
+            status_code=upstream_resp.status_code,
+            headers=extract_response_headers(upstream_resp.headers),
+        )
+    except AdapterError as exc:
+        return adapter_error_response(exc)
+    finally:
+        await upstream_resp.aclose()
+
+
+def unsupported_responses_operation(status_code: int, message: str) -> JSONResponse:
+    response = JSONResponse(
+        {
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": None,
+                "code": None,
+            }
+        },
+        status_code=status_code,
+    )
+    if status_code == 405:
+        response.headers["allow"] = "POST"
+    return response
+
+
+async def dispatch_openai_path(
+    path: str,
+    request: Request,
+    cfg: ProxyConfig,
+    pool: ClientPool,
+) -> Response:
+    canonical_path = canonical_api_path(path)
+    if canonical_path == "responses":
+        if request.method != "POST":
+            return unsupported_responses_operation(
+                405,
+                "the Responses endpoint only supports POST",
+            )
+        if cfg.responses_to_chat["enabled"]:
+            return await handle_openai_responses(request, cfg, pool)
+        return await proxy_request("openai", canonical_path, request, cfg, pool)
+    if canonical_path.startswith("responses/"):
+        return unsupported_responses_operation(
+            501,
+            "stateful Responses sub-operations are not supported by this proxy",
+        )
+    return await proxy_request("openai", path, request, cfg, pool)
+
+
 def should_stream_passthrough(protocol: str, method: str, path: str, body_json: Any) -> bool:
     """判断响应是否需要走流式透传，避免大 body 全量进内存。
 
@@ -2145,7 +2318,7 @@ def build_app(cfg: ProxyConfig, pool: Optional[ClientPool] = None) -> FastAPI:
 
     @app.api_route("/openai/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def openai_proxy(path: str, request: Request):
-        return await proxy_request("openai", path, request, cfg, pool)
+        return await dispatch_openai_path(path, request, cfg, pool)
 
     @app.api_route("/anthropic/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def anthropic_proxy(path: str, request: Request):
@@ -2153,6 +2326,8 @@ def build_app(cfg: ProxyConfig, pool: Optional[ClientPool] = None) -> FastAPI:
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def root_proxy(path: str, request: Request):
+        if path == "v1/responses" or path.startswith("v1/responses/"):
+            return await dispatch_openai_path(path, request, cfg, pool)
         if path.startswith("v1/"):
             return await proxy_request("anthropic", path, request, cfg, pool)
         raise HTTPException(status_code=404, detail="unknown path")
