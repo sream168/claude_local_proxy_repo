@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
+from contextlib import suppress
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
@@ -46,6 +48,92 @@ class RecordingPool:
 
     async def aclose(self) -> None:
         await self.client.aclose()
+
+
+class GatedAsyncByteStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes], *, gate_after_first: bool = False) -> None:
+        self.chunks = chunks
+        self.gate_after_first = gate_after_first
+        self.gate = asyncio.Event()
+        self.blocked = asyncio.Event()
+        self.iteration_started = False
+        self.closed_before_iteration = False
+        self.close_calls = 0
+
+    async def __aiter__(self):
+        self.iteration_started = True
+        for index, chunk in enumerate(self.chunks):
+            if index == 1 and self.gate_after_first:
+                self.blocked.set()
+                await self.gate.wait()
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+        if not self.iteration_started:
+            self.closed_before_iteration = True
+
+
+class DirectASGIExchange:
+    def __init__(self, path: str, body: dict[str, Any]) -> None:
+        raw_body = json.dumps(body, separators=(",", ":")).encode()
+        self.scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"proxy.test"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(raw_body)).encode()),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("proxy.test", 80),
+        }
+        self.raw_body = raw_body
+        self.messages: list[dict[str, Any]] = []
+        self.first_body = asyncio.Event()
+        self._request_sent = False
+        self._disconnect_wait = asyncio.Event()
+
+    async def receive(self) -> dict[str, Any]:
+        if not self._request_sent:
+            self._request_sent = True
+            return {
+                "type": "http.request",
+                "body": self.raw_body,
+                "more_body": False,
+            }
+        await self._disconnect_wait.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(self, message: dict[str, Any]) -> None:
+        self.messages.append(message)
+        if message["type"] == "http.response.body" and message.get("body"):
+            self.first_body.set()
+
+    @property
+    def status_code(self) -> int:
+        start = next(message for message in self.messages if message["type"] == "http.response.start")
+        return start["status"]
+
+    @property
+    def response_headers(self) -> dict[bytes, bytes]:
+        start = next(message for message in self.messages if message["type"] == "http.response.start")
+        return dict(start["headers"])
+
+    @property
+    def response_body(self) -> bytes:
+        return b"".join(
+            message.get("body", b"")
+            for message in self.messages
+            if message["type"] == "http.response.body"
+        )
 
 
 def test_config(**overrides: Any) -> ProxyConfig:
@@ -1759,6 +1847,115 @@ class NonStreamingAdapterIntegrationTests(unittest.IsolatedAsyncioTestCase):
             }
         })
         self.assertEqual(pool.requests, [])
+        await pool.aclose()
+
+
+class StreamingAdapterIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def stream_pool(
+        self,
+        stream: GatedAsyncByteStream,
+        *,
+        status_code: int = 200,
+    ) -> RecordingPool:
+        return RecordingPool(
+            lambda request: httpx.Response(
+                status_code,
+                headers={"content-type": "text/event-stream"},
+                stream=stream,
+                request=request,
+            )
+        )
+
+    def stream_body(self) -> dict[str, Any]:
+        return {"model": "gpt-5.5", "input": "stream it", "stream": True}
+
+    async def test_both_entries_stream_before_upstream_finishes_and_close_once(self) -> None:
+        chat_wire = (FIXTURES / "chat_text_stream.sse").read_bytes()
+        first_end = chat_wire.index(b"\n\n") + 2
+        for path in ("/v1/responses", "/openai/v1/responses"):
+            with self.subTest(path=path):
+                stream = GatedAsyncByteStream(
+                    [chat_wire[:first_end], chat_wire[first_end:first_end + 31], chat_wire[first_end + 31:]],
+                    gate_after_first=True,
+                )
+                pool = self.stream_pool(stream)
+                app = build_app(test_config(), pool=pool)
+                exchange = DirectASGIExchange(path, self.stream_body())
+                task = asyncio.create_task(app(exchange.scope, exchange.receive, exchange.send))
+
+                await asyncio.wait_for(exchange.first_body.wait(), timeout=2)
+                await asyncio.wait_for(stream.blocked.wait(), timeout=2)
+                self.assertFalse(stream.gate.is_set())
+                self.assertTrue(stream.iteration_started)
+                self.assertFalse(stream.closed_before_iteration)
+                self.assertEqual(stream.close_calls, 0)
+                self.assertTrue(
+                    any(
+                        message["type"] == "http.response.body"
+                        and message.get("more_body") is True
+                        for message in exchange.messages
+                    )
+                )
+
+                stream.gate.set()
+                await asyncio.wait_for(task, timeout=2)
+                self.assertEqual(exchange.status_code, 200)
+                self.assertTrue(
+                    exchange.response_headers[b"content-type"].startswith(b"text/event-stream")
+                )
+                events = parse_translated_chunks([exchange.response_body])
+                expected_events = parse_translated_chunks([
+                    (FIXTURES / "responses_text_stream.sse").read_bytes()
+                ])
+                self.assertEqual(
+                    [event["type"] for event in events],
+                    [event["type"] for event in expected_events],
+                )
+                self.assertEqual(events[-1]["response"]["model"], "gpt-5.5")
+                self.assertEqual(
+                    events[-1]["response"]["output"][0]["content"][0]["text"],
+                    "hello",
+                )
+                self.assertEqual(stream.close_calls, 1)
+                await pool.aclose()
+
+    async def test_client_cancellation_closes_gated_upstream_once(self) -> None:
+        chat_wire = (FIXTURES / "chat_text_stream.sse").read_bytes()
+        first_end = chat_wire.index(b"\n\n") + 2
+        stream = GatedAsyncByteStream(
+            [chat_wire[:first_end], chat_wire[first_end:]],
+            gate_after_first=True,
+        )
+        pool = self.stream_pool(stream)
+        app = build_app(test_config(), pool=pool)
+        exchange = DirectASGIExchange("/v1/responses", self.stream_body())
+        task = asyncio.create_task(app(exchange.scope, exchange.receive, exchange.send))
+
+        await asyncio.wait_for(exchange.first_body.wait(), timeout=2)
+        await asyncio.wait_for(stream.blocked.wait(), timeout=2)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(stream.close_calls, 1)
+        self.assertFalse(stream.closed_before_iteration)
+        await pool.aclose()
+
+    async def test_translator_failure_closes_once_and_emits_failed_terminal(self) -> None:
+        stream = GatedAsyncByteStream([b"data: not-json\n\n"])
+        pool = self.stream_pool(stream)
+        app = build_app(test_config(), pool=pool)
+        exchange = DirectASGIExchange("/openai/v1/responses", self.stream_body())
+
+        await asyncio.wait_for(
+            app(exchange.scope, exchange.receive, exchange.send),
+            timeout=2,
+        )
+
+        events = parse_translated_chunks([exchange.response_body])
+        self.assertEqual([event["type"] for event in events], ["error", "response.failed"])
+        self.assertEqual(stream.close_calls, 1)
+        self.assertFalse(stream.closed_before_iteration)
         await pool.aclose()
 
     async def test_non_success_upstream_status_is_preserved_without_reading_body(self) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -2080,9 +2081,43 @@ async def handle_openai_responses(
             await upstream_resp.aclose()
 
     if context.stream:
-        await upstream_resp.aclose()
-        return adapter_error_response(
-            AdapterError("streaming Responses adaptation is not available", status_code=501)
+        close_lock = asyncio.Lock()
+        closed = False
+
+        async def close_once() -> None:
+            nonlocal closed
+            async with close_lock:
+                if closed:
+                    return
+                closed = True
+                await upstream_resp.aclose()
+
+        async def translated_body():
+            decoder = SSEDecoder()
+            translator = ResponsesStreamTranslator(context)
+            try:
+                try:
+                    async for chunk in upstream_resp.aiter_bytes():
+                        for event in decoder.feed(chunk):
+                            for translated in translator.translate(event):
+                                yield translated
+                    for event in decoder.finish():
+                        for translated in translator.translate(event):
+                            yield translated
+                    for translated in translator.finish():
+                        yield translated
+                except Exception as exc:
+                    for translated in translator.finish(exc):
+                        yield translated
+            finally:
+                await close_once()
+
+        return StreamingResponse(
+            translated_body(),
+            status_code=upstream_resp.status_code,
+            media_type="text/event-stream",
+            headers=extract_response_headers(upstream_resp.headers),
+            background=BackgroundTask(close_once),
         )
 
     try:
